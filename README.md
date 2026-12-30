@@ -1,5 +1,9 @@
 # Foyerlight
 
+[![Latest release](https://img.shields.io/github/v/release/TomasUribe/foyerlight)](https://github.com/TomasUribe/foyerlight/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/TomasUribe/foyerlight/total)](https://github.com/TomasUribe/foyerlight/releases)
+[![Buy Me a Coffee](https://img.shields.io/badge/support-buy%20me%20a%20coffee-ffdd00?logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/papux200)
+
 ![Home screen](docs/home.png)
 
 A Stremio-compatible player for a modded Nintendo Switch. It is an independent project and is not made or endorsed by Stremio.
@@ -16,6 +20,10 @@ Settings, the account key and logs are in `config/foyerlight/` on the SD card. *
 | ![Stream list](docs/streams.png) | ![Playing a video](docs/play.png) |
 
 The screenshots show a demo catalog. Foyerlight comes with no films, series or stream addons: you see what the addons you install provide, and it's up to you to use sources you have the right to watch.
+
+If you like the project and want to support it, you can [buy me a coffee](https://www.buymeacoffee.com/papux200). Thank you!
+
+[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/papux200)
 
 ## What works with addons
 | Addon feature | Support |
