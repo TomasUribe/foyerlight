@@ -1,0 +1,5 @@
+build/
+shots/
+*.nro
+*.zip
+__pycache__/
