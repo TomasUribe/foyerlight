@@ -16,6 +16,9 @@ S = [x for x in S if x["name"] != "Usenet"]; S[1:1] = [{"name": "RAR", "rarUrls"
     {"name": "Usenet", "nzbUrl": B + "/arc/x.nzb", "servers": [NS]}, {"name": "Usenet\nown server", "nzbUrl": B + "/arc/x.nzb"}, {"name": "Usenet\nexpired", "nzbUrl": B + "/arc/gone.nzb", "servers": [NS]}]
 S[:0] = [{"name": "Embedded\nsubtitles", "url": B + "/media/subbed.mkv", "behaviorHints": {"proxyHeaders": {"request": {"Referer": "https://foyerlight.test/"}}}},
     {"name": "HTTPS file", "url": "https://media.w3.org/2010/05/sintel/trailer.mp4"}, {"name": "HTTPS HLS", "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"}]
+S.append({"name": "Direct\nno ranges", "url": f"http://127.0.0.1:{R.web(ROOT, PORT + 6)}/norange/clip.mkv"}) # the app has to leave this one to FFmpeg
+for x in S:
+    if x["name"].startswith("Direct\nH.264"): x.setdefault("behaviorHints", {})["bingeGroup"] = "test" # so the next episode gets prepared
 # The first match is broken on purpose: the app has to go on to the next one. The Spanish one comes over https.
 SUBS = [{"id": "0", "lang": "eng", "url": B + "/media/none.srt"}, {"id": "1", "lang": "eng", "url": B + "/media/subs.srt"}, {"id": "2", "lang": "spa", "url": os.environ.get("HTTPS_SUB", B + "/media/subs.srt")}]
 class H(http.server.SimpleHTTPRequestHandler):

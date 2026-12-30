@@ -21,6 +21,8 @@ add("rar part missing", {"rarUrls": src(S["r4"][:-2])}, "-"); add("rar middle mi
 add("zip stored", {"zipUrls": src(["stored.zip"])}); add("zip compressed", {"zipUrls": src(["packed.zip"])}); add("zip split", {"zipUrls": src(ls(r"split\.z\d\d|split\.zip"))}); add("zip cut", {"zipUrls": src(ls(r"cut\.zip\.\d+"))}); add("zip pick compressed", {"zipUrls": src(["packed.zip"]), "fileMustInclude": ["sample"]}, "Sample.mkv")
 add("7z", {"7zipUrls": src(["a.7z"])}); add("7z volumes", {"7zipUrls": src(ls(r"b\.7z\.\d+"))}); add("tar", {"tarUrls": src(["a.tar"])}); add("tgz", {"tgzUrls": src(["a.tgz"])})
 for n, s in (("password", {"zipUrls": src(["locked.zip"])}), ("no video", {"zipUrls": src(["novideo.zip"])}), ("no ranges", {"zipUrls": src(["stored.zip"], "norange/")}), ("404", {"rarUrls": src(["nope.rar"])}), ("not an archive", {"rarUrls": src(["Movie.mkv"])})): add(n, s, "-")
+add("direct", {"url": U + "Movie.mkv"}); add("direct after redirect", {"url": U + "hop/Movie.mkv"}); add("direct, server allows two at once", {"url": U + "two/Movie.mkv"}); add("direct, connections break", {"url": U + "cuts/Movie.mkv"})
+add("direct without ranges", {"url": U + "norange/Movie.mkv"}, "-"); add("direct 404", {"url": U + "nope.mkv"}, "-"); add("direct playlist", {"url": U + "list.m3u8"}, "-"); add("direct server down", {"url": "http://127.0.0.1:1/x.mkv"}, "-"); open(P("list.m3u8"), "w").write("#EXTM3U\n" * 700000)
 store = {}; nz = lambda n, fs, names=None: (open(P(n + ".nzb"), "w").write(R.post(fs, store, names=names)), U + n + ".nzb")[1]; rd = lambda k: [(n, open(P(n), "rb").read()) for n in S[k]]; par = [("x.par2", b"PAR2" * 500)]
 direct = nz("direct", [("note.nfo", note), ("Movie.mkv", movie)] + par); rar = nz("rar", rd("r5") + par); r4 = nz("r4n", rd("r4") + par); hidn = nz("hid", hid); hd = nz("hd", [("a", movie)], ["9f8e7d6c5b"]); zp = nz("zp", [("m.zip", open(P("stored.zip"), "rb").read())]); two = nz("two", [("Sample.mkv", small), ("Movie.mkv", movie)])
 ids = lambda n: re.findall(r">([^<>]+@test)<", open(P(n + ".nzb")).read()); d = [i for i in ids("direct") if i.split(".")[1] == "1"]
@@ -39,7 +41,7 @@ with concurrent.futures.ThreadPoolExecutor(6) as ex:
     for c in C: jobs.append(("", ex.submit(run, sys.argv[1], c)))
     if len(sys.argv) > 2:
         for c in C:
-            if c[0] in ("rar r5", "rar scrambled names", "7z", "zip compressed", "news over TLS", "news second server fills in", "news drops connections", "news two parts gone", "news server down"): jobs.append(("threads: ", ex.submit(run, sys.argv[2], c)))
+            if c[0] in ("rar r5", "rar scrambled names", "7z", "zip compressed", "news over TLS", "news second server fills in", "news drops connections", "news two parts gone", "news server down", "direct", "direct, connections break"): jobs.append(("threads: ", ex.submit(run, sys.argv[2], c)))
     for tag, j in jobs:
         n, rc, out, err = j.result(); san = "Sanitizer" in err or "runtime error" in err; print(("FAIL " if rc or san else "     ") + tag + n + ": " + out.replace("\n", " | "))
         if rc or san: bad += 1; print("       " + "\n       ".join(err.strip().split("\n")[-6 if not san else 0:][:30]))

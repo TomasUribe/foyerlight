@@ -1,5 +1,5 @@
 """Test material for archive and Usenet streams: a RAR 4/5 writer (stored files only), a web server with ranges, and a news server."""
-import http.server, os, random, socket, ssl, struct, subprocess, threading, zlib
+import http.server, os, random, socket, ssl, struct, subprocess, threading, time, zlib
 def vint(n):
     o = b""
     while True:
@@ -42,11 +42,29 @@ def rar5(files, vol, base, method=0, locked=False):
             if after: out.append(cur + end(True)); cur = begin()
     out.append(cur + end(False)); w = max(2, len(str(len(out))))
     return [(base + ".rar", out[0])] if len(out) == 1 else [(f"{base}.part{i+1:0{w}d}.rar", b) for i, b in enumerate(out)]
+class Pace: # connections open, requests served, and the line shared by /slow/
+    lock = threading.Lock(); busy = 0; peak = 0; hops = 0; conns = 0; reqs = 0
 class Web(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"; root = "."
     def log_message(self, *a): pass
+    def setup(self): super().setup(); self.fresh = True
     def do_GET(self):
-        path = self.path.split("?")[0]; plain = path.startswith("/norange/"); path = path.replace("/norange/", "/")
+        path = self.path.split("?")[0]; mode = path.split("/")[1] if path.count("/") > 1 else ""
+        if mode in ("slow", "hop2"): # every connection is 100 ms away, costs two round trips to open, and carries 2.5 MB/s
+            time.sleep(.3 if self.fresh else .1)
+            with Pace.lock: Pace.conns += self.fresh; Pace.reqs += 1; Pace.hops += mode == "hop2"
+            self.fresh = False
+        if mode == "hop2": self.send_response(302); self.send_header("Location", "/slow" + path[5:]); self.send_header("Content-Length", "0"); self.end_headers(); return
+        if mode == "two": # refuses a third request at the same time
+            with Pace.lock: Pace.busy += 1; over = Pace.busy > 2
+            try:
+                if over: self.send_response(503); self.send_header("Content-Length", "0"); self.end_headers(); return
+                time.sleep(.02); return self.file(path, mode)
+            finally:
+                with Pace.lock: Pace.busy -= 1
+        self.file(path, mode)
+    def file(self, path, mode):
+        plain = path.startswith("/norange/"); path = path.replace("/norange/", "/")
         if path.startswith("/hop/"): self.send_response(302); self.send_header("Location", path[4:]); self.send_header("Content-Length", "0"); self.end_headers(); return
         try: d = open(os.path.join(self.root, os.path.basename(path)), "rb").read()
         except OSError: self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
@@ -57,7 +75,11 @@ class Web(http.server.BaseHTTPRequestHandler):
         self.send_response(st); self.send_header("Content-Length", str(e - a))
         if st == 206: self.send_header("Content-Range", f"bytes {a}-{e-1}/{len(d)}")
         self.end_headers()
-        try: self.wfile.write(d[a:e])
+        try:
+            if mode == "slow":
+                for i in range(a, e, 65536): self.wfile.write(d[i:min(e, i + 65536)]); time.sleep(65536 / 2.5e6)
+            elif mode == "cuts" and e - a > 200000 and random.random() < .4: self.wfile.write(d[a:a + 150000]); self.wfile.flush(); self.close_connection = True
+            else: self.wfile.write(d[a:e])
         except OSError: pass
 def web(root, port=0):
     h = type("W", (Web,), {"root": root}); s = http.server.ThreadingHTTPServer(("127.0.0.1", port), h); s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start(); return s.server_address[1]

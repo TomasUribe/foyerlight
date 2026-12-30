@@ -88,10 +88,17 @@ static bool parseIp(const std::string &s, Addr &a) {
     a.ip = ntohl(ia.s_addr); a.port = uint16_t(atoi(s.c_str() + c + 1)); return a.port != 0;
 }
 static bool nonblock(int fd) { int f = fcntl(fd, F_GETFL, 0); return f >= 0 && fcntl(fd, F_SETFL, f | O_NONBLOCK) == 0; }
+// What stays useful between streams, in memory only: DHT contacts, looked-up names, and the file lists and peers of the last few torrents.
+struct Memory { std::mutex m; std::deque<Addr> nodes; std::map<std::string, uint32_t> names; struct Seen { std::string info; std::vector<Addr> peers; }; std::deque<std::pair<std::string, Seen>> seen; };
+static Memory &memory() { static auto *x = new Memory; return *x; }
+std::string knownNodes() { auto &k = memory(); std::lock_guard<std::mutex> g(k.m); std::string o; for (auto &a : k.nodes) o += be32(a.ip) + be16(a.port); return o; }
+static void remember(Memory &k, const Addr &a) { for (auto &n : k.nodes) if (n.ip == a.ip && n.port == a.port) return; k.nodes.push_front(a); if (k.nodes.size() > 120) k.nodes.pop_back(); }
+void addKnownNodes(const std::string &s) { auto &k = memory(); std::lock_guard<std::mutex> g(k.m); for (size_t i = 0; i + 6 <= s.size() && i < 720; i += 6) { Addr a = compact(&s[i]); if (a.ip && a.port) remember(k, a); } }
 static bool resolve(const std::string &host, uint16_t port, Addr &a) {
+    auto &mem = memory(); { std::lock_guard<std::mutex> g(mem.m); auto i = mem.names.find(host); if (i != mem.names.end()) { a = {i->second, port}; return true; } }
     addrinfo h{}, *r = nullptr; h.ai_family = AF_INET; h.ai_socktype = SOCK_DGRAM;
     if (getaddrinfo(host.c_str(), nullptr, &h, &r) || !r) return false;
-    a.ip = ntohl(reinterpret_cast<sockaddr_in *>(r->ai_addr)->sin_addr.s_addr); a.port = port; freeaddrinfo(r); return true;
+    a.ip = ntohl(reinterpret_cast<sockaddr_in *>(r->ai_addr)->sin_addr.s_addr); a.port = port; freeaddrinfo(r); { std::lock_guard<std::mutex> g(mem.m); if (mem.names.size() < 200) mem.names[host] = a.ip; } return true;
 }
 
 struct Rate { // smoothed bytes per second
@@ -108,7 +115,7 @@ struct Peer {
     bool pending() const { return sent < wire.size() || (mse ? !mse->out.empty() || (mse->state == Mse::Done && !out.empty()) : !out.empty()); }
     std::vector<bool> have; int haveCount = 0; std::string pendingBits; std::vector<int> pendingHaves; bool pendingAll = false;
     bool choked = true, interested = false, choking = true, peerInterested = false, fast = false, ext = false;
-    int utMeta = 0, utPex = 0; int64_t metaSize = 0; double metaAsk = 0; int metaPiece = -1; bool metaRefused = false;
+    int utMeta = 0, utPex = 0; int64_t metaSize = 0; double metaAsk = 0; bool metaRefused = false, look = false; int blocks = 0; double patience = 3.3; // look: check now whether it has something for us
     std::deque<Block> inflight; std::deque<std::pair<int, std::pair<int, int>>> uploads;
     Rate down; double since = now(), lastRecv = now(), lastSend = now(), lastBlock = now(); int bad = 0; bool dead = false;
     bool has(int p) const { return size_t(p) < have.size() && have[size_t(p)]; }
@@ -132,11 +139,11 @@ struct Session::Impl {
     // cache
     std::map<int, std::vector<uint8_t>> cache; std::map<int, Active> active; int cur = 0; bool posted = false;
     bool loggedEncrypted = false, loggedUtp = false; int utpOk = 0, utpFail = 0, resets = 0; int64_t downloaded = 0, uploaded = 0; int tcpFail = 0, tcpOk = 0, closedEarly = 0; Rate down, up; double upTokens = 0, tokTime = now();
-    std::vector<UdpTracker> uts; std::vector<Node> nodes; std::set<Addr> nodeSeen; double dhtRound = 0;
+    std::vector<UdpTracker> uts; std::vector<Node> nodes; std::set<Addr> nodeSeen; double dhtRound = 0, dhtNext = 0, connectNext = 0, readyAt = 0, unchokedAt = 0, born = now(); int firstPiece = 0; bool waiting = false; // waiting: the player is out of data
     std::vector<std::string> httpTr;
 
     Impl(Request r, Config c) : rq(std::move(r)), cf(c) {
-        selfId = "-MQ0120-"; while (selfId.size() < 20) selfId += char('0' + rng() % 10);
+        selfId = "-FL0300-"; while (selfId.size() < 20) selfId += char('0' + rng() % 10);
         while (nodeId.size() < 20) nodeId += char(rng());
     }
     // ---- piece helpers
@@ -176,7 +183,17 @@ struct Session::Impl {
         nPieces = int(hashes.size() / 20);
         if (total <= 0 || files.empty() || (total + pieceLen - 1) / pieceLen != nPieces) return false;
         fileSel = chooseFile(); if (fileSel < 0 || files[size_t(fileSel)].size <= 0) return false;
-        cur = int(files[size_t(fileSel)].offset / pieceLen); return true;
+        firstPiece = cur = int(files[size_t(fileSel)].offset / pieceLen); readyAt = now(); return true;
+    }
+    // The start and the end of the file (where many files keep their index) stay wanted while the player opens it.
+    int tail() const { return std::max(firstPiece, lastPiece() - (pieceLen < (1 << 20) ? 1 : 0)); }
+    bool hot(int p) const { return now() - readyAt < 45 && maxHeld() > 6 && (p == firstPiece || (p >= tail() && p <= lastPiece())); }
+    bool hungry() const { int n = 0; for (auto &p : peers) n += p->handshaken && !p->choked; return n < 8; }
+    void keep() { // for the next stream
+        auto &k = memory(); std::lock_guard<std::mutex> g(k.m); for (auto &n : nodes) if (n.replied) remember(k, n.a);
+        if (!ready || metaBuf.size() > (1 << 20)) return;
+        for (size_t i = 0; i < k.seen.size(); i++) if (k.seen[i].first == rq.hash) { k.seen.erase(k.seen.begin() + long(i)); break; }
+        Memory::Seen s; s.info = metaBuf; for (auto &p : peers) if (p->handshaken && !p->incoming && s.peers.size() < 60) s.peers.push_back(p->a); k.seen.push_front({rq.hash, s}); if (k.seen.size() > 6) k.seen.pop_back();
     }
     int chooseFile() const {
         if (rq.fileIdx >= 0 && size_t(rq.fileIdx) < files.size()) return rq.fileIdx;
@@ -195,16 +212,16 @@ struct Session::Impl {
         for (size_t i = 0; i < size_t(nPieces) && i / 8 < p.pendingBits.size(); i++) if (p.pendingBits[i / 8] >> (7 - i % 8) & 1) p.have[i] = true;
         for (int i : p.pendingHaves) if (i >= 0 && i < nPieces) p.have[size_t(i)] = true;
         p.pendingBits.clear(); p.pendingHaves.clear();
-        p.haveCount = int(std::count(p.have.begin(), p.have.end(), true));
+        p.haveCount = int(std::count(p.have.begin(), p.have.end(), true)); p.look = true;
     }
     void askMeta(Peer &p, double t) {
         if (ready || !p.utMeta || p.metaRefused || p.metaSize <= 0 || p.metaSize > (16 << 20)) return;
         if (!metaSize) { metaSize = p.metaSize; metaBuf.assign(size_t(metaSize), 0); metaGot.assign(size_t((metaSize + kBlock - 1) / kBlock), false); }
-        if (p.metaSize != metaSize || (p.metaPiece >= 0 && t - p.metaAsk < 5)) return;
+        if (p.metaSize != metaSize || t - p.metaAsk < 3) return;
         std::vector<int> need; for (size_t i = 0; i < metaGot.size(); i++) if (!metaGot[i]) need.push_back(int(i));
         if (need.empty()) return;
-        p.metaPiece = need[rng() % need.size()]; p.metaAsk = t;
-        send(p, 20, std::string(1, char(p.utMeta)) + "d8:msg_typei0e5:piecei" + std::to_string(p.metaPiece) + "ee");
+        p.metaAsk = t; size_t from = rng() % need.size(); // several at once, each peer from another place
+        for (size_t i = 0; i < need.size() && i < 8; i++) send(p, 20, std::string(1, char(p.utMeta)) + "d8:msg_typei0e5:piecei" + std::to_string(need[(from + i) % need.size()]) + "ee");
     }
     void onExtended(Peer &p, const std::string &b, double t) {
         if (b.empty()) return;
@@ -214,7 +231,7 @@ struct Session::Impl {
             if (d["m"]["ut_pex"].t == Ben::Int) p.utPex = int(d["m"]["ut_pex"].i & 255);
             p.metaSize = d["metadata_size"].i; askMeta(p, t);
         } else if (b[0] == 1 && !ready) { // ut_metadata
-            int k = int(d["piece"].i); p.metaPiece = -1;
+            int k = int(d["piece"].i);
             if (d["msg_type"].i == 2) { p.metaRefused = true; return; }
             if (d["msg_type"].i != 1 || k < 0 || size_t(k) >= metaGot.size() || p.metaSize != metaSize) return;
             size_t want = size_t(std::min<int64_t>(kBlock, metaSize - int64_t(k) * kBlock));
@@ -223,9 +240,9 @@ struct Session::Impl {
             if (std::count(metaGot.begin(), metaGot.end(), false) == 0) {
                 if (sha1(metaBuf.data(), metaBuf.size()) != rq.hash) { metaSize = 0; metaGot.clear(); p.metaRefused = true; return; }
                 if (!loadInfo(metaBuf)) { failed = true; error = "This torrent has no playable v1 file list"; }
-                else { ready = true; for (auto &q : peers) if (q->handshaken) applyHaves(*q); }
+                else { ready = true; keep(); for (auto &q : peers) if (q->handshaken) applyHaves(*q); }
                 cv.notify_all();
-            } else askMeta(p, t);
+            } else { bool more = false; for (size_t i = 0; i < metaGot.size() && !more; i++) more = !metaGot[i]; if (more && metaGot.size() > 8) p.metaAsk = std::min(p.metaAsk, t - 2.8); }
         } else if (b[0] == 2) addCompact(d["added"].s); // ut_pex
     }
 
@@ -239,7 +256,7 @@ struct Session::Impl {
     bool makeRoom(int forPiece) {
         while (int(cache.size() + active.size()) >= maxHeld()) {
             int worst = -1, dist = 0;
-            auto consider = [&](int q) { int x = q < cur ? (cur - q) * 2 : q > winEnd() ? q - winEnd() + 1 : 0; if (x > dist) { dist = x; worst = q; } };
+            auto consider = [&](int q) { if (hot(q)) return; int x = q < cur ? (cur - q) * 2 : q > winEnd() ? q - winEnd() + 1 : 0; if (x > dist) { dist = x; worst = q; } };
             for (auto &c : cache) consider(c.first);
             for (auto &c : active) consider(c.first);
             if (worst < 0 || worst == forPiece) return false;
@@ -248,46 +265,54 @@ struct Session::Impl {
         return true;
     }
     void moved() { // read position jumped: stop fetching what is no longer wanted
-        std::vector<int> gone; for (auto &a : active) if (a.first < cur || a.first > winEnd()) gone.push_back(a.first);
+        std::vector<int> gone; for (auto &a : active) if ((a.first < cur || a.first > winEnd()) && !hot(a.first)) gone.push_back(a.first);
         for (int g : gone) dropPiece(g);
     }
     void fill(Peer &p, double t) {
         if (!ready || p.choked || !p.interested) return;
-        size_t depth = size_t(std::clamp(p.down.v * 2.5 / kBlock, 6.0, 160.0));
+        size_t depth = size_t(std::clamp(p.down.v * 2.5 / kBlock, 8.0, 200.0)); if (p.blocks < 64) depth = std::max(depth, size_t(8 + p.blocks)); // grows with every block at first, before there is a rate to go by
         if (t - p.lastBlock > 8 && !p.inflight.empty()) depth = 1; // stalled peer
         if (p.inflight.size() >= depth) return;
         double best = 0; for (auto &q : peers) best = std::max(best, q->down.v);
         int end = winEnd(), first = cur;
         while (first <= end && cache.count(first)) first++;
         bool slow = best > 200e3 && p.down.v < best / 8;
-        for (int pass = 0; pass < 2; pass++) for (int q = first; q <= end; q++) { // slow peers work further ahead first
-            bool ahead = q >= first + 3; if (slow && ahead != (pass == 0)) continue;
-            if (!slow && pass) return;
-            if (!p.has(q) || cache.count(q)) continue;
+        const double late = waiting ? .7 : 2; const int soon = first + int(std::max<int64_t>(2, (4 << 20) / pieceLen)); // what plays in the next seconds is asked of a second peer when the first is slow
+        auto take = [&](int q) { // false when this peer has enough to do
+            if (!p.has(q) || cache.count(q)) return true;
             auto it = active.find(q);
             if (it == active.end()) {
-                if (!makeRoom(q)) continue;
+                if (!makeRoom(q)) return true;
                 Active a; size_t n = size_t(blocks(q)); a.data.resize(size_t(pieceSize(q))); a.got.assign(n, 0); a.reqs.assign(n, 0); a.asked.assign(n, 0); a.left = int(n);
                 it = active.emplace(q, std::move(a)).first;
             }
-            Active &a = it->second; bool urgent = q < first + 2;
+            Active &a = it->second; bool urgent = q < soon || hot(q);
             for (size_t b = 0; b < a.got.size(); b++) {
                 if (a.got[b]) continue;
                 if (a.reqs[b]) { // duplicate an overdue block of an urgent piece
-                    if (!urgent || slow || a.reqs[b] > 2 || t - a.asked[b] < 2.5) continue;
+                    if (!urgent || slow || a.reqs[b] > 2 || t - a.asked[b] < late) continue;
                     if (std::any_of(p.inflight.begin(), p.inflight.end(), [&](const Block &x) { return x.piece == q && x.idx == int(b); })) continue;
                 }
                 a.reqs[b]++; a.asked[b] = t; if (p.inflight.empty()) p.lastBlock = t;
                 p.inflight.push_back({q, int(b), t}); sendReq(p, 6, q, int(b));
-                if (p.inflight.size() >= depth) return;
+                if (p.inflight.size() >= depth) return false;
             }
+            return true;
+        };
+        if (!slow) {
+            if (first <= end && !take(first)) return;
+            if (now() - readyAt < 45) for (int q = tail(); q <= lastPiece(); q++) if (hot(q) && !take(q)) return;
+        }
+        for (int pass = 0; pass < (slow ? 2 : 1); pass++) for (int q = first; q <= end; q++) { // slow peers work further ahead first
+            if (slow && (q >= first + 3) != (pass == 0)) continue;
+            if (!take(q)) return;
         }
     }
     void onPiece(Peer &p, const std::string &b, double t) {
         if (b.size() < 8 || !ready) return;
         int q = int(rd32(&b[0])), off = int(rd32(&b[4])); size_t n = b.size() - 8;
         if (off < 0 || off % kBlock) return;
-        int idx = off / kBlock; p.down.add(n); down.add(n); p.lastBlock = t;
+        int idx = off / kBlock; p.blocks++; p.down.add(n); down.add(n); p.lastBlock = t;
         auto f = std::find_if(p.inflight.begin(), p.inflight.end(), [&](const Block &x) { return x.piece == q && x.idx == idx; });
         if (f == p.inflight.end()) return; // cancelled or never asked for
         unqueue(*f); p.inflight.erase(f);
@@ -322,13 +347,14 @@ struct Session::Impl {
             std::string bits(size_t(nPieces + 7) / 8, 0); for (auto &c : cache) bits[size_t(c.first / 8)] = char(bits[size_t(c.first / 8)] | (0x80 >> (c.first % 8)));
             send(p, 5, bits);
         } else if (p.fast) send(p, 15);
-        if (p.ext) send(p, 20, std::string(1, 0) + "d1:md11:ut_metadatai1e6:ut_pexi2ee1:pi" + std::to_string(port) + "e4:reqqi250e1:v7:Foyerlighte");
+        if (!ready) { p.interested = true; send(p, 2); } // so it can let us in while the file list is still on its way
+        if (p.ext) send(p, 20, std::string(1, 0) + "d1:md11:ut_metadatai1e6:ut_pexi2ee1:pi" + std::to_string(port) + "e4:reqqi250e1:v10:Foyerlighte");
     }
     void message(Peer &p, uint8_t id, const std::string &b, double t) {
         auto idx = [&] { return b.size() >= 4 ? int(rd32(&b[0])) : -1; };
         switch (id) {
         case 0: p.choked = true; if (!p.fast) releaseAll(p); break;
-        case 1: p.choked = false; break;
+        case 1: p.choked = false; if (!unchokedAt) unchokedAt = t; break;
         case 2: p.peerInterested = true; break;
         case 3: p.peerInterested = false; break;
         case 4: if (!ready) { if (p.pendingHaves.size() < 200000) p.pendingHaves.push_back(idx()); } else if (idx() >= 0 && idx() < nPieces && !p.has(idx())) { p.have[size_t(idx())] = true; p.haveCount++; } break;
@@ -405,28 +431,32 @@ struct Session::Impl {
     }
     Utp::Send toPeer(const Addr &a) { return [this, a](const std::string &b) { return sendUdp(a, b); }; }
     void connectMore(double t) {
-        int half = 0, halfUtp = 0, tcp = 0, good = 0; std::set<Addr> have;
+        const int maxHalf = 48, maxHalfUtp = hungry() ? 300 : 32; // uTP attempts cost no socket
+        const bool rush = hungry(); int half = 0, halfUtp = 0, tcp = 0, good = 0; std::set<Addr> have;
         for (auto &p : peers) { (p->utp ? halfUtp : half) += !p->handshaken; tcp += !p->utp; good += p->handshaken; have.insert(p->a); }
         std::vector<std::pair<const Addr, Known> *> order; for (auto &k : known) order.push_back(&k);
         std::shuffle(order.begin(), order.end(), rng);
         std::stable_sort(order.begin(), order.end(), [](auto *a, auto *b) { return a->second.fails < b->second.fails; });
         for (auto *kp : order) {
-            auto &k = *kp; if (good >= cf.maxPeers || int(peers.size()) >= cf.maxPeers + 48) return;
+            auto &k = *kp; if (good >= cf.maxPeers || int(peers.size()) >= cf.maxPeers + maxHalf + maxHalfUtp) return;
             if (k.second.connected || k.second.banned || k.second.retry > t || k.second.fails > 4 || have.count(k.first)) continue;
+            bool tcpFull = half >= maxHalf || tcp >= cf.maxPeers + maxHalf;
+            if (!k.second.otherWay && cf.tcp && cf.utp != Config::Never && (k.second.utp ? halfUtp >= maxHalfUtp && !tcpFull : tcpFull && halfUtp < maxHalfUtp)) k.second.utp = !k.second.utp; // start with whichever transport has room
             auto p = std::make_unique<Peer>(); p->a = k.first;
             if (k.second.utp) {
-                if (halfUtp >= 32) continue;
+                if (halfUtp >= maxHalfUtp) continue;
                 p->utp = std::make_unique<Utp>(uint16_t(rng())); halfUtp++;
             } else {
-                if (half >= 32 || tcp >= cf.maxPeers + 16) continue;
-                int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) { half = 32; continue; }
-                if (!nonblock(fd)) { close(fd); half = 32; continue; }
+                if (tcpFull) continue;
+                int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) { half = maxHalf; continue; }
+                if (!nonblock(fd)) { close(fd); half = maxHalf; continue; }
                 int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                 auto sa = k.first.sa(); int r = connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof sa);
                 if (r < 0 && errno != EINPROGRESS) { close(fd); tcpFail++; unreachable(k.second, t); continue; }
                 p->fd = fd; half++; tcp++;
             }
             k.second.connected = true; k.second.retry = t + 30;
+            if (rush && !k.second.fails) p->patience = 1.6; // most addresses are dead, and live ones answer quickly; the rest get longer the second time
             hello(*p); if (cf.encryption != Config::Never && k.second.encrypt) p->mse = std::make_unique<Mse>(true, rq.hash, rng);
             peers.push_back(std::move(p));
         }
@@ -434,8 +464,8 @@ struct Session::Impl {
     void unreachable(Known &k, double t) { // no answer at all: try the other transport straight away, then wait
         k.connected = false; bool both = cf.tcp && cf.utp != Config::Never;
         if (both) k.utp = !k.utp;
-        if (both && !k.otherWay) { k.otherWay = true; k.retry = t + 0.2; return; }
-        k.otherWay = false; k.fails++; k.retry = t + 20 + 30 * k.fails;
+        if (both && !k.otherWay) { k.otherWay = true; k.retry = t; return; }
+        k.otherWay = false; k.fails++; k.retry = t + (k.fails == 1 && hungry() ? 4 : 20 + 30 * k.fails);
     }
     void onUtp(const Addr &from, const std::string &b, double t) {
         auto ty = Utp::type(b); uint16_t id = Utp::id(b);
@@ -491,7 +521,7 @@ struct Session::Impl {
             if (n.replied || n.tries >= 2 || t - n.asked < 2) continue;
             n.asked = t; n.tries++;
             sendUdp(n.a, "d1:ad2:id20:" + nodeId + "9:info_hash20:" + rq.hash + "e1:q9:get_peers2:roi1e1:t2:gp1:y1:qe");
-            if (++sent >= 8) break;
+            if (++sent >= 24) break;
         }
         if (nodes.size() > 400) nodes.resize(400);
     }
@@ -505,13 +535,13 @@ struct Session::Impl {
             if (s[0] == 'd') {
                 Ben v; size_t pos = 0; if (!bdecode(s, pos, v) || v["y"].s != "r") continue;
                 const Ben &r = v["r"]; if (r["id"].s.size() != 20) continue;
-                for (auto &x : nodes) if (x.a.ip == from.ip && x.a.port == from.port) { x.replied = true; if (x.id.empty()) x.id = r["id"].s; }
+                for (auto &x : nodes) if (x.a.ip == from.ip && x.a.port == from.port) { x.replied = true; dhtNext = std::min(dhtNext, t + (hungry() ? .1 : 2)); if (x.id.empty()) x.id = r["id"].s; }
                 for (auto &x : r["values"].l) if (x.s.size() == 6) addPeer(compact(&x.s[0]));
                 const std::string &ns = r["nodes"].s; for (size_t k = 0; k + 26 <= ns.size(); k += 26) addNode(ns.substr(k, 20), compact(&ns[k + 20]));
             } else if (n >= 8) for (auto &u : uts) {
                 if (!u.resolved || u.a.ip != from.ip || u.a.port != from.port || rd32(&s[4]) != u.tid) continue;
                 uint32_t act = rd32(&s[0]);
-                if (act == 0 && n >= 16 && u.stage == 1) { u.cid = s.substr(8, 8); u.stage = 2; u.tries = 0; u.next = 0; }
+                if (act == 0 && n >= 16 && u.stage == 1) { u.cid = s.substr(8, 8); u.stage = 2; u.tries = 0; u.next = 0; trackers(t); }
                 else if (act == 1 && n >= 20 && u.stage == 2) { addCompact(s.substr(20)); u.stage = 0; u.tries = 0; u.next = t + std::clamp<double>(rd32(&s[8]), 120, 1800); }
                 else if (act == 3) { u.stage = 0; u.tries = 0; u.next = t + 300; }
             }
@@ -550,22 +580,30 @@ struct Session::Impl {
             for (size_t i = 0; i < peers.size(); i++) if (peers[i]->utp && !peers[i]->dead) pumpUtp(*peers[i], t);
             if (posted) { posted = false; moved(); }
             bool second = t > tick; if (second) tick = t + 1;
-            if (second) { resets = 0; down.tick(t); up.tick(t); trackers(t); dht(t); connectMore(t); }
+            if (second) { resets = 0; down.tick(t); up.tick(t); }
+            trackers(t); if (t >= dhtNext) { dhtNext = t + (hungry() ? .4 : 1.5); dht(t); }
+            if (t >= connectNext) { connectNext = t + (hungry() ? .2 : 1); connectMore(t); }
             upTokens = std::min(double(cf.uploadLimit), upTokens + (t - tokTime) * double(cf.uploadLimit)); tokTime = t;
             if (t > choke) { choke = t + 10; unchoke(); }
             publish();
             for (auto &pp : peers) {
                 Peer &p = *pp; if (p.dead) continue;
+                if (p.connecting && t - p.since > p.patience) { p.dead = true; continue; }
                 if (second) {
                     p.down.tick(t);
-                    if ((p.connecting && t - p.since > 4) || (!p.handshaken && t - p.since > 9) || t - p.lastRecv > 130) { p.dead = true; continue; }
+                    if ((!p.handshaken && t - p.since > 9) || t - p.lastRecv > 130) { p.dead = true; continue; }
                     if (p.handshaken && t - p.lastSend > 90) p.out += be32(0);
                     askMeta(p, t);
+                }
+                if (second || p.look) {
+                    p.look = false;
                     if (ready && p.handshaken) {
                         // Look past the window: dropping interest whenever it fills would cost a choke round trip.
                         bool want = false; for (int q = cur, e = lastPiece(); q <= e && !want; q++) want = p.has(q) && !cache.count(q);
                         if (want != p.interested) { p.interested = want; send(p, want ? 2 : 3); }
                     }
+                }
+                if (second) {
                     if (!p.inflight.empty() && t - p.lastBlock > 20) { releaseAll(p); if (t - p.lastBlock > 40 && peers.size() > 10) p.dead = true; }
                     // Make room for new peers when full: drop ones that have done nothing for a while.
                     if (int(peers.size()) >= cf.maxPeers && t - p.since > 60 && p.down.v < 1000 && rng() % 20 == 0) p.dead = true;
@@ -581,12 +619,13 @@ struct Session::Impl {
                 if (k != known.end()) {
                     Known &n = k->second;
                     if (p.connecting) unreachable(n, t);
-                    else if (cf.encryption != Config::Never && !p.handshaken && !n.other) { n.connected = false; n.other = true; n.encrypt = !n.encrypt; n.retry = t + 0.5; } // reachable but hung up: try the other mode soon
+                    else if (cf.encryption != Config::Never && !p.handshaken && !n.other) { n.connected = false; n.other = true; n.encrypt = !n.encrypt; n.retry = t + 0.05; } // reachable but hung up: try the other mode soon
                     else { n.connected = false; n.fails = p.handshaken ? 0 : n.fails + 1; n.retry = t + 20 + 30 * n.fails; }
                 }
                 peers.erase(peers.begin() + long(i));
             }
         }
+        { std::lock_guard<std::mutex> g(m); keep(); }
         for (auto &p : peers) if (p->utp) p->utp->close(now(), toPeer(p->a)); else close(p->fd);
         peers.clear(); close(udp); if (lst >= 0) close(lst);
     }
@@ -608,29 +647,33 @@ struct Session::Impl {
             if (tr.compare(0, 6, "udp://") == 0) {
                 std::string h = tr.substr(6); h = h.substr(0, h.find('/')); auto c = h.rfind(':'); if (c == std::string::npos || uts.size() >= 24) continue;
                 UdpTracker u; u.host = h.substr(0, c); u.port = uint16_t(atoi(h.c_str() + c + 1)); uts.push_back(u);
-            } else if (tr.compare(0, 4, "http") == 0 && httpTr.size() < 8) httpTr.push_back(tr);
+            } else if (tr.compare(0, 4, "http") == 0 && httpTr.size() < 5) httpTr.push_back(tr);
         }
         for (auto &p : rq.peers) { Addr a; if (parseIp(p, a)) addPeer(a); }
+        auto &k = memory(); std::lock_guard<std::mutex> g(k.m); if (cf.dht) { for (auto &a : k.nodes) addNode("", a); }
+        for (auto &s : k.seen) if (cf.remember && s.first == rq.hash) { for (auto &a : s.second.peers) addPeer(a); metaBuf = s.second.info; if (loadInfo(metaBuf)) ready = true; else { files.clear(); total = 0; metaBuf.clear(); } break; }
         return true;
     }
     // Name lookups and HTTP announces block, so they get a thread that shares ownership of this object.
-    void helper() {
+    void helper(const std::shared_ptr<Impl> &self) {
         std::vector<std::pair<std::string, uint16_t>> boot;
         if (cf.dht) boot = {{"router.bittorrent.com", 6881}, {"dht.transmissionbt.com", 6881}, {"router.utorrent.com", 6881}, {"dht.libtorrent.org", 25401}};
-        for (size_t i = 0; i < std::max(boot.size(), uts.size()) && !stop; i++) {
-            Addr a;
-            if (i < boot.size() && resolve(boot[i].first, boot[i].second, a)) { std::lock_guard<std::mutex> g(m); addNode("", a); }
-            if (i < uts.size() && resolve(uts[i].host, uts[i].port, a)) { std::lock_guard<std::mutex> g(m); uts[i].a = a; uts[i].resolved = true; }
-        }
-        while (!stop && !httpTr.empty()) {
-            for (auto &tr : httpTr) {
-                if (stop) return;
-                std::string h; for (unsigned char c : rq.hash) { char b[4]; snprintf(b, sizeof b, "%%%02X", c); h += b; }
-                auto r = http::get(tr + (tr.find('?') == std::string::npos ? "?" : "&") + "info_hash=" + h + "&peer_id=" + selfId + "&port=" + std::to_string(port) + "&uploaded=0&downloaded=0&left=1000000&compact=1&numwant=100&event=started", 12, 1 << 20, &stop);
-                Ben v; size_t pos = 0; if (!r.ok() || !bdecode(r.body, pos, v)) continue;
-                std::lock_guard<std::mutex> g(m); addCompact(v["peers"].s);
-                for (auto &p : v["peers"].l) { Addr a; if (parseIp(p["ip"].s + ":" + std::to_string(p["port"].i), a)) addPeer(a); }
-            }
+        struct Job { std::string host; uint16_t port; int ut; }; auto todo = std::make_shared<std::deque<Job>>();
+        for (size_t i = 0; i < std::max(boot.size(), uts.size()); i++) { if (i < uts.size()) todo->push_back({uts[i].host, uts[i].port, int(i)}); if (i < boot.size()) todo->push_back({boot[i].first, boot[i].second, -1}); }
+        for (int n = 0; n < 4; n++) work::spawn([self, todo] { // one dead name must not hold up the others
+            for (;;) {
+                Job j; { std::lock_guard<std::mutex> g(self->m); if (self->stop || todo->empty()) return; j = todo->front(); todo->pop_front(); }
+                Addr a; if (!resolve(j.host, j.port, a)) continue;
+                std::lock_guard<std::mutex> g(self->m); if (j.ut < 0) { self->addNode("", a); self->dhtNext = 0; } else { self->uts[size_t(j.ut)].a = a; self->uts[size_t(j.ut)].resolved = true; }
+            } });
+        for (auto &tr : httpTr) work::spawn([self, tr] { try { self->announce(tr); } catch (const std::exception &e) { fprintf(stderr, "tracker: %s\n", e.what()); } });
+    }
+    void announce(const std::string &tr) {
+        while (!stop) {
+            std::string h; for (unsigned char c : rq.hash) { char b[4]; snprintf(b, sizeof b, "%%%02X", c); h += b; }
+            auto r = http::get(tr + (tr.find('?') == std::string::npos ? "?" : "&") + "info_hash=" + h + "&peer_id=" + selfId + "&port=" + std::to_string(port) + "&uploaded=0&downloaded=0&left=1000000&compact=1&numwant=200&event=started", 12, 1 << 20, &stop);
+            Ben v; size_t pos = 0;
+            if (r.ok() && bdecode(r.body, pos, v)) { std::lock_guard<std::mutex> g(m); addCompact(v["peers"].s); for (auto &p : v["peers"].l) { Addr a; if (parseIp(p["ip"].s + ":" + std::to_string(p["port"].i), a)) addPeer(a); } }
             for (int i = 0; i < 3000 && !stop; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -644,7 +687,7 @@ Session::Session(Request r, Config c) : d(std::make_shared<Impl>(std::move(r), c
         try { s->loop(); return; } catch (const std::exception &e) { fprintf(stderr, "torrent engine stopped: %s\n", e.what()); }
         { std::lock_guard<std::mutex> g(s->m); s->failed = true; s->error = "The torrent engine hit an error"; s->stop = true; s->publish(); } s->cv.notify_all();
     });
-    work::spawn([s] { try { s->helper(); } catch (const std::exception &e) { fprintf(stderr, "tracker lookup stopped: %s\n", e.what()); } });
+    work::spawn([s] { try { s->helper(s); } catch (const std::exception &e) { fprintf(stderr, "tracker lookup stopped: %s\n", e.what()); } });
 }
 Session::~Session() { d->stop = true; d->cv.notify_all(); }
 void waitForSessions(int ms) { work::wait(ms); }
@@ -665,11 +708,11 @@ int64_t Session::read(int64_t off, void *buf, size_t n, const std::atomic<bool> 
     for (;;) {
         auto it = d->cache.find(p);
         if (it != d->cache.end()) {
-            int64_t in = abs - int64_t(p) * d->pieceLen; size_t k = size_t(std::min({int64_t(n), int64_t(it->second.size()) - in, f.size - off}));
+            d->waiting = false; int64_t in = abs - int64_t(p) * d->pieceLen; size_t k = size_t(std::min({int64_t(n), int64_t(it->second.size()) - in, f.size - off}));
             memcpy(buf, &it->second[size_t(in)], k); return int64_t(k);
         }
         if (cancel || d->stop) return -1;
-        d->cv.wait_until(l, std::chrono::system_clock::now() + std::chrono::milliseconds(100));
+        d->waiting = true; d->cv.wait_until(l, std::chrono::system_clock::now() + std::chrono::milliseconds(100));
     }
 }
 Stats Session::stats() const { std::lock_guard<std::mutex> g(d->sm); return d->snap; }

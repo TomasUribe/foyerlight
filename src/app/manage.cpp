@@ -84,6 +84,7 @@ struct SettingsScreen : Screen {
             {"Audio language", s.audioLang.empty() ? "Original" : langName(s.audioLang), "Preferred when a video has several", [&s, lang] { lang(s.audioLang, "Audio language", "Original"); }},
             {"Subtitle size", s.subSize < 40 ? "Small" : s.subSize < 50 ? "Medium" : "Large", "", [&s, saved] { s.subSize = s.subSize < 40 ? 44 : s.subSize < 50 ? 56 : 34; saved(); }},
             {"Hardware decoding", s.hwdec ? "On" : "Off", "Turn off if a video shows a wrong or frozen picture", [&s, saved] { s.hwdec = !s.hwdec; saved(); }},
+            {"Motion blending", s.blend ? "On" : "Off", "Softens the uneven steps of 24 and 25 fps films in camera pans. Applies after a restart.", [&s, saved] { s.blend = !s.blend; saved(); }},
             {"Share while watching torrents", s.upload ? "On" : "Off", "Uploads pieces to other viewers, up to 256 KB per second. Other peers can see your IP address either way.", [&s, saved] { s.upload = !s.upload; saved(); }},
             {"Torrent connections", std::to_string(s.peers), "Fewer can help on slow Wi-Fi", [&s, saved] { s.peers = s.peers >= 60 ? 20 : s.peers + 20; saved(); }},
             {"Streaming server", s.server.empty() ? "This console" : s.server, "Optional. Let a computer running Stremio handle torrents and YouTube, like 192.168.1.20:11470", [&s] { std::string u; if (platform::keyboard("Streaming server address (empty for this console)", s.server, false, u)) { if (!u.empty() && u.find("://") == std::string::npos) u = "http://" + u; s.server = u; app.store.save(); } }},
@@ -98,12 +99,12 @@ struct SettingsScreen : Screen {
     }
     void input(In &in) override { auto r = rows(); int n = int(r.size()); if (in.left) app.leaveToRail(); if (in.up && sel) sel--; if (in.down && sel < n - 1) sel++; if (in.a) r[size_t(sel)].act(); }
     std::vector<std::pair<std::string, std::string>> hints() override { return {{"A", "Change"}}; }
-    void draw() override { gfx::text("Settings", 172, 56, 46, INK, true); auto r = rows(); for (size_t i = 0; i < r.size(); i++) { Rect q{172, 142 + float(i) * 92, 1690, 84}; bool f = int(i) == sel && !app.railFocused(); gfx::rect(q, f ? PANEL2 : PANEL, 18); if (f) gfx::outline(q, AMBER, 4, 18); gfx::text(r[i].name, 204, q.y + (r[i].help.empty() ? 25.f : 11.f), 28, INK, true); gfx::text(r[i].help, 204, q.y + 48, 21, DIM, false, gfx::Left, 1180); gfx::text(r[i].value, 1830, q.y + 27, 27, AMBER, false, gfx::Right, 460); auto a = r[i].act; app.hot(q, [this, i, a] { sel = int(i); a(); }); } gfx::text("Foyerlight 0.2.2. An independent player for Stremio addons, not made by Stremio.", 172, 992, 22, DIM); }
+    void draw() override { gfx::text("Settings", 172, 56, 46, INK, true); auto r = rows(); for (size_t i = 0; i < r.size(); i++) { Rect q{172, 138 + float(i) * 84, 1690, 77}; bool f = int(i) == sel && !app.railFocused(); gfx::rect(q, f ? PANEL2 : PANEL, 18); if (f) gfx::outline(q, AMBER, 4, 18); gfx::text(r[i].name, 204, q.y + (r[i].help.empty() ? 22.f : 8.f), 28, INK, true); gfx::text(r[i].help, 204, q.y + 45, 21, DIM, false, gfx::Left, 1180); gfx::text(r[i].value, 1830, q.y + 23, 27, AMBER, false, gfx::Right, 460); auto a = r[i].act; app.hot(q, [this, i, a] { sel = int(i); a(); }); } gfx::text("Foyerlight 0.3.0. An independent player for Stremio addons, not made by Stremio.", 172, 992, 22, DIM); }
 };
 ScreenP makeSettings() { return std::make_shared<SettingsScreen>(); }
 
 struct PlayerScreen : Screen {
-    Stream s; std::string url; Meta m; std::string vid, title, err; float idle = 0, lastSave = 0; bool begun = false, left = false, finding = false, subsTried = false; std::vector<Subtitle> subs; std::deque<Subtitle> tryNext; int subJob = 0; bool subAsked = false;
+    Stream s; std::string url; Meta m; std::string vid, title, err; float idle = 0, lastSave = 0; bool begun = false, left = false, finding = false, subsTried = false; std::vector<Subtitle> subs; std::deque<Subtitle> tryNext; int subJob = 0; bool subAsked = false; int nextState = 0; std::shared_ptr<Stream> nextPick = std::make_shared<Stream>();
     PlayerScreen(const Stream &a, std::string u, const Meta &b, std::string v, std::string t) : s(a), url(std::move(u)), m(b), vid(std::move(v)), title(std::move(t)) {}
     ~PlayerScreen() override { platform::keepAwake(false); }
     bool video() const override { return true; }
@@ -130,10 +131,16 @@ struct PlayerScreen : Screen {
         if (p.pos > p.dur * .93) { if (auto *n = next()) { x.videoId = n->id; x.positionMs = 1; x.durationMs = 0; } else x.positionMs = 0; }
         app.saveLibraryItem(x, push); lastSave = app.time;
     }
-    void leave() { if (left) return; left = true; save(true); app.frames.report(); app.player.stop(); platform::keepAwake(false); app.pop(); }
+    void leave() { if (left) return; left = true; save(true); app.frames.report(); app.player.forget(); app.player.stop(); platform::keepAwake(false); app.pop(); }
+    static void sameRelease(const std::vector<Addon> &l, const std::string &from, const std::string &grp, const std::string &ty, const std::string &id, Stream &pick) { std::string e; if (!grp.empty()) for (auto &a : l) if (a.name == from && a.supports("stream", ty, id)) for (auto &x : fetchStreams(a, ty, id, e)) if (x.bingeGroup == grp && pick.kind == Stream::Unknown) pick = x; }
+    void lookAhead() { // near the end: find the next episode, and start loading it once this one is complete
+        auto &p = app.player; const Video *n = next(); if (!n || !p.started || p.dur < 60) return;
+        if (!nextState && p.dur - p.pos < 180) { nextState = 1; auto l = app.store.addons; auto pick = nextPick; std::string ty = m.type, from = s.addon, grp = s.bingeGroup, id = n->id; app.jobs.run(life, [=] { sameRelease(l, from, grp, ty, id, *pick); }, [=] { nextState = 2; }); }
+        if (nextState == 2 && nextPick->kind != Stream::Unknown && p.cached > p.dur - 3 && p.dur - p.pos < 90 && app.store.set.server.empty() && (s.infoHash.empty() || s.infoHash != nextPick->infoHash)) { nextState = 3; p.prepare(*nextPick); }
+    }
     void playNext() { // same addon and release group when possible, otherwise let the user pick
-        const Video *n = next(); if (!n || finding) return; finding = true; save(true); Video v = *n; std::string t = "S" + std::to_string(v.season) + " E" + std::to_string(v.episode) + "  " + v.title; auto l = app.store.addons; auto pick = std::make_shared<Stream>(); std::string ty = m.type, from = s.addon, grp = s.bingeGroup;
-        app.jobs.run(life, [=] { std::string e; if (!grp.empty()) for (auto &a : l) if (a.name == from && a.supports("stream", ty, v.id)) for (auto &x : fetchStreams(a, ty, v.id, e)) if (x.bingeGroup == grp && pick->kind == Stream::Unknown) *pick = x; }, [=] { left = true; app.frames.report(); app.player.stop(); app.pop(); if (pick->kind != Stream::Unknown) app.play(*pick, m, v.id, t); else app.openStreams(m, v.id, t); });
+        const Video *n = next(); if (!n || finding) return; finding = true; save(true); Video v = *n; std::string t = "S" + std::to_string(v.season) + " E" + std::to_string(v.episode) + "  " + v.title; auto l = app.store.addons; auto pick = std::make_shared<Stream>(); if (nextState > 1) *pick = *nextPick; std::string ty = m.type, from = s.addon, grp = s.bingeGroup;
+        app.jobs.run(life, [=] { if (pick->kind == Stream::Unknown) sameRelease(l, from, grp, ty, v.id, *pick); }, [=] { left = true; app.frames.report(); app.player.stop(); app.pop(); if (pick->kind != Stream::Unknown) app.play(*pick, m, v.id, t); else app.openStreams(m, v.id, t); });
     }
     void trackMenu(const std::string &type) {
         std::vector<Option> o; bool sub = type == "sub"; int n = 0; bool any = false; for (auto &t : app.player.tracks) if (t.type == type) any |= t.selected; if (sub) o.push_back({"Off", "", [this] { subJob++; tryNext.clear(); app.player.setTrack("sub", 0); }, !any});
@@ -153,11 +160,12 @@ struct PlayerScreen : Screen {
         if (bad) { gfx::rect({0, 0, 1920, 1080}, BG); gfx::text("This stream could not be played", 960, 450, 42, INK, true, gfx::Center); gfx::text(err.empty() ? p.error : err, 960, 520, 27, DIM, false, gfx::Center, 1500); gfx::text("Press B and try another one", 960, 570, 27, DIM, false, gfx::Center); return; }
         if (!p.started) {
             gfx::rect({0, 0, 1920, 1080}, BG); if (!m.background.empty()) app.images.draw(m.background, {0, 0, 1920, 1080}, 0, .3f); gfx::text(m.name, 960, 370, 48, INK, true, gfx::Center, 1500); gfx::text(title, 960, 440, 28, AMBER, false, gfx::Center, 1500); spinner(960, 570, 40);
-            std::string l = "Opening the stream"; if (p.archive()) { auto t = p.archiveStatus(); l = t.step + (t.ready && t.rate > 1000 ? " at " + sizeText(t.rate) + "/s" : ""); } if (p.torrent()) { auto t = p.torrentStats(); l = !t.connected ? "Looking for peers, " + std::to_string(t.known) + " found" : !t.metadata ? "Reading the torrent from " + std::to_string(t.connected) + " peers" : "Buffering from " + std::to_string(t.connected) + " peers at " + sizeText(t.downRate) + "/s"; } gfx::text(l, 960, 660, 28, DIM, false, gfx::Center); gfx::text("B  Cancel", 1880, 1032, 24, DIM, false, gfx::Right); return;
+            std::string l = "Opening the stream"; if (p.archive() || p.straight()) { auto t = p.archiveStatus(); l = t.step + (t.ready && t.rate > 1000 ? " at " + sizeText(t.rate) + "/s" : ""); } if (p.torrent()) { auto t = p.torrentStats(); l = !t.connected ? "Looking for peers, " + std::to_string(t.known) + " found" : !t.metadata ? "Reading the torrent from " + std::to_string(t.connected) + " peers" : "Buffering from " + std::to_string(t.connected) + " peers at " + sizeText(t.downRate) + "/s"; } gfx::text(l, 960, 660, 28, DIM, false, gfx::Center); gfx::text("B  Cancel", 1880, 1032, 24, DIM, false, gfx::Right); return;
         }
         if (!subsTried && !subs.empty() && !app.store.set.subLang.empty() && !p.tracks.empty()) { subsTried = true; bool has = false; for (auto &t : p.tracks) has |= t.type == "sub" && canon(t.lang) == app.store.set.subLang; if (!has) { for (auto &x : subs) if (canon(x.lang) == app.store.set.subLang && tryNext.size() < 4) tryNext.push_back(x); if (tryNext.empty()) subsTried = false; else { Subtitle x = tryNext.front(); tryNext.pop_front(); loadSubtitle(x, false); } } }
         if (p.subFailed) { p.subFailed = false; subtitleFailed(); }
         if (app.time - lastSave > 60) save(false);
+        lookAhead();
         if (p.ended && !finding) { if (next()) playNext(); else leave(); return; }
         if (p.buffering || finding) spinner(960, 520, 46);
         p.liftSubtitles(idle < 4 || p.paused);

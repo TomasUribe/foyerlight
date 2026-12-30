@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
 
     Seeder a(""), b("--fast"), c("--corrupt");
     auto req = [&](std::initializer_list<int> ports) { Request r; r.hash = fromHex(a.hash); for (int p : ports) r.peers.push_back("127.0.0.1:" + std::to_string(p)); return r; };
-    Config cf; cf.dht = false; cf.port = 0; cf.cacheBytes = 1 << 20; // far smaller than the file
+    Config cf; cf.dht = cf.remember = false; cf.port = 0; cf.cacheBytes = 1 << 20; // far smaller than the file
     auto whole = [&](Session &s) { auto t0 = std::chrono::steady_clock::now(); std::string out, buf(50000, 0); int64_t n; while ((n = s.read(int64_t(out.size()), &buf[0], buf.size(), cancel)) > 0) out.append(buf, 0, size_t(n)); printf("read %zu bytes in %.1fs\n", out.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); return hex(sha1(out.data(), out.size())); };
     { Session s(req({a.port}), cf); CHECK(s.waitReady(cancel)); CHECK(s.fileName() == "t/v/film.mkv" && s.size() == 9000001 && s.files().size() == 2);
       char x[10]; CHECK(s.read(9000000, x, 10, cancel) == 1); CHECK(s.read(9000001, x, 10, cancel) == 0); CHECK(whole(s) == a.sum); }
@@ -85,6 +85,7 @@ int main(int argc, char **argv) {
     { // leeching from another Foyerlight session exercises the upload side
         Config big = cf; big.cacheBytes = 64 << 20; big.uploadLimit = 50 << 20; big.port = uint16_t(40000 + getpid() % 20000); Session s(req({a.port}), big); CHECK(s.waitReady(cancel)); CHECK(whole(s) == a.sum);
         auto r = req({big.port}); r.fileIdx = 1; Config lc = cf; lc.encryption = Config::First; Session l(r, lc); std::this_thread::sleep_for(std::chrono::seconds(2)); CHECK(l.stats().connected == 1); CHECK(l.stats().encrypted == 1); CHECK(!l.stats().metadata); lc.tcp = false; Session v(r, lc); std::this_thread::sleep_for(std::chrono::seconds(2)); CHECK(v.stats().connected == 1 && v.stats().utp == 1 && v.stats().encrypted == 1); } // the same port answers uTP
+    waitForSessions(3000); { Config k = cf; k.remember = true; Session s(req({}), k); CHECK(s.stats().metadata); CHECK(whole(s) == a.sum); } // file list and peers are known from the sessions above
     { Request r = req({}); r.hash = "short"; Session s(r, cf); CHECK(!s.waitReady(cancel) && s.stats().failed); }
     waitForSessions(3000);
     printf(fails ? "%d FAILED\n" : "torrent tests passed\n", fails); fflush(stdout);

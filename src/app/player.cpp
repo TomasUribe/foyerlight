@@ -1,5 +1,6 @@
 #include "player.hpp"
 #include "../core/json.hpp"
+#include "../core/threads.hpp"
 #include <SDL.h>
 #include <algorithm>
 #include <clocale>
@@ -52,8 +53,12 @@ bool Player::init(const PlayerOptions &o, std::string &err) {
     setlocale(LC_NUMERIC, "C"); mpv = mpv_create(); if (!mpv) { err = "The video player could not start"; return false; }
     auto set = [&](const char *k, const std::string &v) { int r = mpv_set_option_string(M, k, v.c_str()); if (r < 0) fprintf(stderr, "mpv option %s=%s: %s\n", k, v.c_str(), mpv_error_string(r)); };
     set("config", "no"); set("vo", "libmpv"); set("idle", "yes"); set("input-default-bindings", "no"); set("osd-level", "0"); set("terminal", "yes"); set("msg-level", "all=warn,vd=info");
-    set("profile", "fast"); set("hwdec", o.hwdec ? "nvtegra-copy" : "no"); set("hwdec-codecs", "h264,hevc,vp8,vp9,vc1,mpeg2video"); set("vd-lavc-threads", "3"); set("video-sync", "audio"); set("framedrop", "decoder+vo");
-    set("cache", "yes"); set("demuxer-max-bytes", std::to_string(o.demuxCache)); set("demuxer-max-back-bytes", std::to_string(o.demuxCache / 4)); set("demuxer-readahead-secs", "60"); set("cache-pause-initial", "yes"); set("cache-pause-wait", "2"); set("network-timeout", "40");
+    set("profile", "fast"); set("hwdec", o.hwdec ? "nvtegra-copy" : "no"); set("hwdec-codecs", "h264,hevc,vp8,vp9,vc1,mpeg2video"); set("vd-lavc-threads", "3");
+    // Every frame is shown for a whole number of screen refreshes in a steady pattern, and the sound is stretched by a hair to match.
+    set("video-sync", "display-resample"); set("display-fps-override", "60"); set("interpolation", o.blend ? "yes" : "no"); set("tscale", "oversample");
+    set("vd-queue-enable", o.small ? "no" : "yes"); set("vd-queue-max-samples", "8"); set("vd-queue-max-bytes", std::to_string(128 << 20)); // decoded ahead, so one hard frame doesn't show
+    set("demuxer-lavf-analyzeduration", "2"); set("audio-buffer", "0.3"); set("framedrop", "decoder+vo");
+    set("cache", "yes"); set("demuxer-max-bytes", std::to_string(o.demuxCache)); set("demuxer-max-back-bytes", std::to_string(o.demuxCache / 4)); set("demuxer-readahead-secs", "60"); set("cache-pause-initial", "yes"); set("cache-pause-wait", "1"); set("network-timeout", "40");
     for (auto k : {"cache-on-disk", "gpu-shader-cache", "icc-cache", "save-position-on-quit", "resume-playback"}) set(k, "no"); // nothing about a video ever goes to the SD card
     set("sub-auto", "no"); set("sub-font-provider", "none"); set("sub-font", "DejaVu Sans");
 #ifdef __SWITCH__
@@ -75,31 +80,57 @@ bool Player::init(const PlayerOptions &o, std::string &err) {
     for (auto k : {"track-list", "hwdec-current", "video-codec"}) mpv_observe_property(M, 0, k, MPV_FORMAT_STRING);
     return true;
 }
-void Player::shutdown() { stop(); if (ctx) mpv_render_context_free(R); if (mpv) mpv_terminate_destroy(M); ctx = mpv = nullptr; }
+void Player::shutdown() { forget(); stop(); if (ctx) mpv_render_context_free(R); if (mpv) mpv_terminate_destroy(M); ctx = mpv = nullptr; }
 static void setList(mpv_handle *h, const char *name, const std::vector<std::string> &v) {
     std::vector<mpv_node> n(v.size()); for (size_t i = 0; i < v.size(); i++) { n[i].format = MPV_FORMAT_STRING; n[i].u.string = const_cast<char *>(v[i].c_str()); }
     mpv_node_list l{int(n.size()), n.data(), nullptr}; mpv_node root; root.format = MPV_FORMAT_NODE_ARRAY; root.u.list = &l; mpv_set_property(h, name, MPV_FORMAT_NODE, &root);
+}
+static bool playlist(const std::string &u) { std::string p = u.substr(0, u.find_first_of("?#")); for (auto &c : p) c = char(tolower((unsigned char)c)); auto ends = [&](const char *e) { size_t n = strlen(e); return p.size() >= n && p.compare(p.size() - n, n, e) == 0; }; return ends(".m3u8") || ends(".m3u") || ends(".mpd"); }
+static double clockNow() { return double(SDL_GetPerformanceCounter()) / double(SDL_GetPerformanceFrequency()); }
+static std::string keyOf(const stremio::Stream &s) { return std::to_string(s.kind) + "|" + s.url + "|" + s.infoHash + "|" + std::to_string(s.fileIdx) + "|" + s.filename + "|" + (s.parts.empty() ? "" : s.parts[0].first); }
+// Sets up the reader for this stream. Leaves both readers empty when FFmpeg has to open the address itself.
+bool Player::source(const stremio::Stream &s, Source &o, std::string &err) {
+    o = Source(); o.key = keyOf(s); o.cancel = std::make_shared<std::atomic<bool>>(false);
+    if (s.kind == stremio::Stream::Torrent) {
+        bt::Request r; r.trackers = s.trackers; r.fileIdx = s.fileIdx; r.filename = s.filename; r.mustInclude = s.fileMustInclude;
+        if (!s.infoHash.empty()) r.hash = bt::fromHex(s.infoHash); else { bt::Magnet m; if (bt::parseMagnet(s.url, m)) { r.hash = m.hash; r.trackers = m.trackers; } }
+        if (r.hash.size() != 20) { err = "This torrent link is not valid"; return false; }
+        bt::Config c; c.cacheBytes = opt.torrentCache; c.upload = opt.upload; c.maxPeers = opt.peers; o.session = std::make_shared<bt::Session>(r, c);
+    } else if (s.kind == stremio::Stream::Archive || s.kind == stremio::Stream::Usenet) o.files = std::make_shared<media::Session>(s, newsServers, opt.torrentCache);
+    else if (s.kind == stremio::Stream::Url && s.url.compare(0, 4, "http") == 0 && !playlist(s.url)) o.files = std::make_shared<media::Session>(s, newsServers, size_t(opt.small ? 16 : 64) << 20);
+    return true;
+}
+void Player::prepare(const stremio::Stream &s) {
+    if (opt.small || !mpv || ahead.key == keyOf(s)) return;
+    forget(); std::string e; if (!source(s, ahead, e)) return;
+    if (auto f = ahead.files) { auto c = ahead.cancel; work::spawn([f, c] { try { char b[1024]; if (f->open(*c)) f->read(0, b, sizeof b, *c); } catch (const std::exception &x) { fprintf(stderr, "next stream: %s\n", x.what()); } }); }
+}
+void Player::forget() { if (ahead.cancel) *ahead.cancel = true; if (ahead.files) ahead.files->abort(); ahead = Source(); }
+void Player::load(const std::string &target, double start) {
+    mpv_set_property_string(M, "start", start > 5 ? std::to_string(int(start)).c_str() : "none");
+    const char *cmd[] = {"loadfile", target.c_str(), nullptr}; mpv_command_async(M, 0, cmd);
+}
+bool Player::fallBack() { // our own reader could not go on: let FFmpeg try the same address
+    if (!direct || !files || plain.empty()) return false;
+    fprintf(stderr, "playback: handing this link to FFmpeg (%s)\n", files->status().error.c_str()); why = files->status().error; if (why.find("plain video") != std::string::npos || why.find("in pieces") != std::string::npos) why.clear(); *cancel = true; files->abort(); files.reset(); cancel.reset(); direct = false; buffering = true; ended = failed = false; load(plain, pos); return true;
 }
 bool Player::play(const stremio::Stream &s, const std::string &url, double start, std::string &err) {
     stop(); if (!mpv) { err = "The video player is not running"; return false; }
     pos = start; dur = cached = subDelay = 0; dropped = 0; paused = ended = failed = started = subFailed = false; { std::lock_guard<std::mutex> g(subGate); subTexts.clear(); } buffering = true; error.clear(); tracks.clear(); codec.clear(); decoder.clear();
     std::string target = url.empty() ? s.url : url;
-    if (url.empty() && s.kind == stremio::Stream::Torrent) {
-        bt::Request r; r.trackers = s.trackers; r.fileIdx = s.fileIdx; r.filename = s.filename; r.mustInclude = s.fileMustInclude;
-        if (!s.infoHash.empty()) r.hash = bt::fromHex(s.infoHash); else { bt::Magnet m; if (bt::parseMagnet(s.url, m)) { r.hash = m.hash; r.trackers = m.trackers; } }
-        if (r.hash.size() != 20) { err = "This torrent link is not valid"; return false; }
-        bt::Config c; c.cacheBytes = opt.torrentCache; c.upload = opt.upload; c.maxPeers = opt.peers;
-        cancel = std::make_shared<std::atomic<bool>>(false); session = std::make_shared<bt::Session>(r, c); target = "foyerlight://torrent";
-    }
-    if (url.empty() && (s.kind == stremio::Stream::Archive || s.kind == stremio::Stream::Usenet)) {
-        cancel = std::make_shared<std::atomic<bool>>(false); files = std::make_shared<media::Session>(s, newsServers, opt.torrentCache); target = "foyerlight://files";
-    }
+    began = clockNow(); opened = stallAt = stalled = 0; stalls = 0; direct = false; why.clear(); plain = target; mpv_set_property_string(M, "cache-pause-wait", "1");
+    if (url.empty()) {
+        Source o; bool warm = ahead.key == keyOf(s) && !(ahead.files && ahead.files->status().failed);
+        if (warm) { o = ahead; ahead = Source(); } else { forget(); if (!source(s, o, err)) return false; }
+        fprintf(stderr, "playback: %s%s\n", o.session ? "torrent" : !o.files ? "stream for FFmpeg" : s.kind == stremio::Stream::Url ? "direct link" : "archive", warm ? ", prepared earlier" : "");
+        if (o.session || o.files) { cancel = o.cancel; session = o.session; files = o.files; direct = s.kind == stremio::Stream::Url; target = session ? "foyerlight://torrent" : "foyerlight://files"; }
+    } else forget();
     std::vector<std::string> h; std::string ua, ref;
     for (auto &x : s.headers) { std::string k = x.first; for (auto &c : k) c = char(tolower(c)); if (k == "user-agent") ua = x.second; else if (k == "referer") ref = x.second; else h.push_back(x.first + ": " + x.second); }
-    setList(M, "http-header-fields", h); mpv_set_property_string(M, "user-agent", ua.empty() ? "Foyerlight/0.1" : ua.c_str()); mpv_set_property_string(M, "referrer", ref.c_str());
-    mpv_set_property_string(M, "start", start > 5 ? std::to_string(int(start)).c_str() : "none"); mpv_set_property_string(M, "sub-delay", "0"); mpv_set_property_string(M, "sid", "auto"); mpv_set_property_string(M, "aid", "auto");
+    setList(M, "http-header-fields", h); mpv_set_property_string(M, "user-agent", ua.empty() ? "Foyerlight/0.3" : ua.c_str()); mpv_set_property_string(M, "referrer", ref.c_str());
+    mpv_set_property_string(M, "sub-delay", "0"); mpv_set_property_string(M, "sid", "auto"); mpv_set_property_string(M, "aid", "auto");
     int f = 0; mpv_set_property(M, "pause", MPV_FORMAT_FLAG, &f);
-    const char *cmd[] = {"loadfile", target.c_str(), nullptr}; mpv_command_async(M, 0, cmd); active = true; return true;
+    load(target, start); active = true; return true;
 }
 void Player::stop() {
     if (cancel) *cancel = true;
@@ -110,18 +141,21 @@ void Player::stop() {
 void Player::pump() {
     if (!mpv) return;
     for (mpv_event *e; (e = mpv_wait_event(M, 0))->event_id != MPV_EVENT_NONE;) {
-        if (e->event_id == MPV_EVENT_FILE_LOADED) started = true;
-        else if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) buffering = false;
+        if (e->event_id == MPV_EVENT_FILE_LOADED) { started = true; if (!opened) opened = clockNow() - began; }
+        else if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) { buffering = false; if (opened > 0) { fprintf(stderr, "playback: file open after %.1f s, first picture after %.1f s\n", opened, clockNow() - began); opened = -1; } }
         else if (e->event_id == MPV_EVENT_COMMAND_REPLY && e->reply_userdata == SUBTITLE) { if (e->error < 0) { fprintf(stderr, "subtitles: %s\n", mpv_error_string(e->error)); subFailed = true; } }
         else if (e->event_id == MPV_EVENT_END_FILE) {
             auto *x = static_cast<mpv_event_end_file *>(e->data);
-            if (x->reason == MPV_END_FILE_REASON_ERROR && active) { failed = true; error = mpv_error_string(x->error); if (session && session->stats().failed) error = session->stats().error; if (files && files->status().failed) error = files->status().error; }
+            if (x->reason == MPV_END_FILE_REASON_ERROR && active) { if (fallBack()) continue; failed = true; error = mpv_error_string(x->error); if (session && session->stats().failed) error = session->stats().error; if (files && files->status().failed) error = files->status().error; if (!files && !session && !why.empty()) error = why; }
             else if (x->reason == MPV_END_FILE_REASON_EOF) ended = true;
         } else if (e->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             auto *p = static_cast<mpv_event_property *>(e->data); std::string n = p->name;
             if (p->format == MPV_FORMAT_DOUBLE) { double v = *static_cast<double *>(p->data); if (n == "time-pos") pos = v; else if (n == "duration") dur = v; else cached = v; }
             else if (p->format == MPV_FORMAT_INT64) dropped = *static_cast<int64_t *>(p->data);
-            else if (p->format == MPV_FORMAT_FLAG) { bool v = *static_cast<int *>(p->data); if (n == "pause") paused = v; else if (n == "eof-reached") ended = v && started; else if (v) buffering = true; else if (started) buffering = false; }
+            else if (p->format == MPV_FORMAT_FLAG) { bool v = *static_cast<int *>(p->data); if (n == "pause") paused = v; else if (n == "eof-reached") { ended = v && started; if (ended && files && files->status().failed) fallBack(); }
+                else if (n == "paused-for-cache" && started && opened < 0 && v != (stallAt > 0) && (stallAt > 0 || clockNow() - seekAt > 10)) { // ran dry while playing: collect more before going on each time
+                    if (v) { stallAt = clockNow(); stalls++; buffering = true; mpv_set_property_string(M, "cache-pause-wait", stalls > 1 ? "6" : "3"); } else { stalled += clockNow() - stallAt; stallAt = 0; buffering = false; }
+                } else if (v) buffering = true; else if (started) buffering = false; }
             else if (p->format == MPV_FORMAT_STRING) {
                 std::string v = *static_cast<char **>(p->data);
                 if (n == "hwdec-current") decoder = v; else if (n == "video-codec") codec = v;
@@ -133,7 +167,7 @@ void Player::pump() {
 void Player::render(int w, int h) { if (!ctx) return; mpv_opengl_fbo f{0, w, h, 0}; int flip = 1, block = 0; mpv_render_param p[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &f}, {MPV_RENDER_PARAM_FLIP_Y, &flip}, {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block}, {MPV_RENDER_PARAM_INVALID, nullptr}}; mpv_render_context_render(R, p); }
 void Player::swapped() { if (ctx) mpv_render_context_report_swap(R); }
 void Player::togglePause() { int f = !paused; mpv_set_property_async(M, 0, "pause", MPV_FORMAT_FLAG, &f); }
-void Player::seekTo(double s) { std::string t = std::to_string(std::max(0.0, s)); const char *c[] = {"seek", t.c_str(), "absolute+keyframes", nullptr}; mpv_command_async(M, 0, c); pos = s; ended = false; }
+void Player::seekTo(double s) { seekAt = clockNow(); mpv_set_property_string(M, "cache-pause-wait", "1"); std::string t = std::to_string(std::max(0.0, s)); const char *c[] = {"seek", t.c_str(), "absolute+keyframes", nullptr}; mpv_command_async(M, 0, c); pos = s; ended = false; }
 void Player::setTrack(const std::string &type, int id) { std::string v = id ? std::to_string(id) : "no"; mpv_set_property_string(M, type == "sub" ? "sid" : "aid", v.c_str()); }
 void Player::addSubtitle(const std::string &text, const std::string &t, const std::string &l) {
     std::string u; { std::lock_guard<std::mutex> g(subGate); u = "foyersub://" + std::to_string(subTexts.size()); subTexts.push_back(std::make_shared<const std::string>(text)); }
@@ -141,8 +175,8 @@ void Player::addSubtitle(const std::string &text, const std::string &t, const st
 }
 std::string Player::timing() {
     std::string s; if (!mpv) return s;
-    for (auto k : {"container-fps", "frame-drop-count", "decoder-frame-drop-count", "vo-delayed-frame-count"}) { char *v = mpv_get_property_string(M, k); s += std::string(s.empty() ? "" : ", ") + k + " " + (v ? v : "-"); mpv_free(v); }
-    return s;
+    for (auto k : {"container-fps", "frame-drop-count", "decoder-frame-drop-count", "vo-delayed-frame-count", "mistimed-frame-count", "display-sync-active", "vsync-ratio", "vsync-jitter", "estimated-display-fps", "audio-speed-correction", "video-params/w", "video-params/h", "video-params/pixelformat", "video-codec", "hwdec-current", "video-bitrate"}) { char *v = mpv_get_property_string(M, k); s += std::string(s.empty() ? "" : ", ") + k + " " + (v ? v : "-"); mpv_free(v); }
+    char b[80]; snprintf(b, sizeof b, "; ran dry %d times, %.1f s in all", stalls, stalled); return s + b;
 }
 void Player::liftSubtitles(bool up) { if (up == lifted) return; lifted = up; mpv_set_property_string(M, "sub-pos", up ? "78" : "100"); }
 void Player::setSubDelay(double s) { subDelay = s; mpv_set_property_async(M, 0, "sub-delay", MPV_FORMAT_DOUBLE, &s); }
@@ -152,6 +186,8 @@ bool Player::init(const PlayerOptions &o, std::string &) { opt = o; return true;
 void Player::shutdown() {}
 bool Player::play(const stremio::Stream &, const std::string &, double s, std::string &) { active = started = true; buffering = false; pos = std::max(s, 754.0); dur = 5400; cached = pos + 240; tracks = {{1, "audio", "", "eng", true}, {1, "sub", "", "spa", false}}; return true; }
 void Player::stop() { active = false; }
+void Player::prepare(const stremio::Stream &) {}
+void Player::forget() {}
 void Player::pump() {}
 void Player::render(int, int) { glDisable(GL_SCISSOR_TEST); glClearColor(.1f, .12f, .16f, 1); glClear(GL_COLOR_BUFFER_BIT); }
 void Player::swapped() {}

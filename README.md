@@ -39,7 +39,7 @@ If you like the project and want to support it, you can [buy me a coffee](https:
 | Usenet (NZB) | Yes, posted directly or inside the archives above. Needs a news server: the addon's, or yours in Settings. No PAR2 repair: missing parts are skipped |
 | Archives with a password, DRM services | No |
 
-Video is kept in memory only and is gone when you stop watching. The SD card holds just settings, your addon and library lists, and two logs that restart with every launch (1 MB each at most). Peers can see your IP address. Uploading can be turned off in Settings. Peers that require encryption (MSE/PE) are supported; that hides the traffic from simple filtering, not your IP address. Peers that do not answer over TCP are tried over uTP.
+Video is kept in memory only and is gone when you stop watching. The SD card holds just settings, your addon and library lists, a list of public DHT contacts that makes torrents start sooner, and two logs that restart with every launch (1 MB each at most). Peers can see your IP address. Uploading can be turned off in Settings. Peers that require encryption (MSE/PE) are supported; that hides the traffic from simple filtering, not your IP address. Peers that do not answer over TCP are tried over uTP.
 
 ## Build
 - Switch: `./build_switch.sh` (Docker image `devkitpro/devkita64`). `TEST=1` makes a scripted build for emulators.

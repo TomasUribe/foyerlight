@@ -10,10 +10,10 @@ bool zipPieces(Volumes &, Entry &); bool tarPieces(Volumes &, Entry &);
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 struct Session::Impl {
     stremio::Stream s; std::vector<std::string> servers; size_t cache; std::shared_ptr<Blocks> blocks; std::shared_ptr<Volumes> vols; std::unique_ptr<Unpacker> unpack;
-    Flag gone{false}; std::vector<Piece> pieces; int64_t size = 0, unpacked = 0, lastAhead = -1; std::string name; bool news = false; int holes = 0;
+    Flag gone{false}; std::vector<Piece> pieces; int64_t size = 0, unpacked = 0, lastAhead = -1, jumpAt = 0, nextAt = 0; std::string name; bool news = false; int holes = 0;
     std::shared_ptr<Blocks> shown; // the same as blocks, guarded by m for other threads
     void show() { std::lock_guard<std::mutex> g(m); shown = blocks; if (gone) blocks->stop(); }
-    std::mutex m; Status st; double at = now(); int64_t seen = 0;
+    std::mutex opening; std::mutex m; Status st; double at = now(); int64_t seen = 0;
     void step(const std::string &t) { std::lock_guard<std::mutex> g(m); st.step = t; }
     bool fail(std::string e) { std::string b = blocks ? blocks->failure() : ""; if (e.empty()) e = b.empty() ? "The stream could not be read" : b; std::lock_guard<std::mutex> g(m); st.failed = true; st.error = e; fprintf(stderr, "stream: %s\n", e.c_str()); return false; }
     bool nzb(const Flag &cancel, std::vector<int> &order, Wish &w) {
@@ -39,6 +39,13 @@ struct Session::Impl {
         step("Connecting to the news server"); blocks = newsBlocks(std::move(use), std::move(l), cache); show(); return true;
     }
     bool open(const Flag &cancel) {
+        if (s.kind == stremio::Stream::Url) { // a plain link, read over a few connections at once
+            step("Opening the stream"); blocks = httpBlocks({{s.url, -1}}, s.headers, cache, true); blocks->start(4); show();
+            char h[512]; int64_t r = blocks->some(0, 0, h, sizeof h, cancel); if (cancel || gone) return false;
+            std::string t(h, size_t(std::max<int64_t>(r, 0))); size_t b = t.find_first_not_of("\xEF\xBB\xBF \r\n\t"); size = blocks->knownSize(0);
+            if (r <= 0 || size < (4 << 20) || b == std::string::npos || t[b] == '#' || t[b] == '<' || t[b] == '{' || t[b] == '[') { blocks->stop(); return fail(r <= 0 ? "" : "This stream is not a plain video file"); } // playlists, pages and hosts without ranges are for FFmpeg
+            pieces.push_back({0, 0, 0, size}); name = blocks->name(0); return done();
+        }
         std::vector<int> order; Wish w; w.idx = s.fileIdx; w.must = s.mustInclude; w.filename = s.filename;
         if (s.kind == stremio::Stream::Usenet) { if (!nzb(cancel, order, w)) return false; }
         else {
@@ -67,10 +74,12 @@ struct Session::Impl {
         step("Unpacking the archive"); unpack = std::make_unique<Unpacker>(vols); if (!unpack->open(w, err)) return fail(err);
         name = unpack->name; size = unpack->size; return done();
     }
-    bool done() { fprintf(stderr, "stream: %d part(s), %s, %lld MB\n", vols->count(), unpack ? "compressed" : "read in place", (long long)(size >> 20)); std::lock_guard<std::mutex> g(m); st.ready = true; st.step = "Buffering"; return true; }
+    bool done() { fprintf(stderr, "stream: %d part(s), %s, %lld MB\n", vols ? vols->count() : 1, unpack ? "compressed" : "read in place", (long long)(size >> 20)); std::lock_guard<std::mutex> g(m); st.ready = true; st.step = "Buffering"; return true; }
     void plan(size_t i, int64_t off) { // tell the workers what comes next
+        if (off != nextAt) jumpAt = off;
         if (lastAhead >= 0 && off >= lastAhead && off < lastAhead + (1 << 20)) return;
         lastAhead = off; std::vector<Id> next; int64_t room = int64_t(blocks->aheadBytes());
+        if (blocks->live() && !news) room = std::min(room, (2 << 20) + 2 * (off - jumpAt)); // right after a jump, what is needed now must not share the line with much else
         for (; i < pieces.size() && room > 0 && next.size() < 400; i++) { auto &p = pieces[i]; int64_t bs = blocks->blockSize(p.vol), a = p.off + std::max<int64_t>(0, off - p.at), e = p.off + p.len; for (int64_t b = a / bs; b * bs < e && room > 0 && next.size() < 400; b++) { next.push_back({p.vol, int(b)}); room -= bs; } }
         blocks->ahead(next);
     }
@@ -78,7 +87,9 @@ struct Session::Impl {
         if (off >= size || !n) return 0;
         if (unpack) { if (off != unpacked) return -1; int64_t r = unpack->read(buf, n); if (r > 0) unpacked += r; else if (r < 0 && !cancel) fail("The archive could not be unpacked: " + unpack->error); return r; }
         size_t i = size_t(std::upper_bound(pieces.begin(), pieces.end(), off, [](int64_t o, const Piece &p) { return o < p.at; }) - pieces.begin()) - 1; auto &p = pieces[i]; int64_t in = off - p.at; if (in >= p.len) return 0;
-        plan(i, off); n = size_t(std::min<int64_t>(int64_t(n), p.len - in)); auto b = blocks->at(p.vol, p.off + in, cancel);
+        plan(i, off); n = size_t(std::min<int64_t>(int64_t(n), p.len - in));
+        if (blocks->live()) { int64_t r = blocks->some(p.vol, p.off + in, buf, n, cancel); if (r > 0) nextAt = off + r; else if (!cancel && !gone) { fail(r ? "" : "The host sent less than it promised"); r = -1; } return r; }
+        auto b = blocks->at(p.vol, p.off + in, cancel);
         if (b) { holes = 0; size_t skip = size_t(p.off + in - b->at); n = std::min(n, b->data.size() - skip); memcpy(buf, b->data.data() + skip, n); return int64_t(n); }
         if (cancel || gone) return -1;
         if (!news || !blocks->failure().empty()) { fail(""); return -1; }
@@ -91,7 +102,7 @@ struct Session::Impl {
 Session::Session(const stremio::Stream &s, const std::vector<std::string> &n, size_t c) : d(std::make_unique<Impl>()) { d->s = s; d->servers = s.servers; d->servers.insert(d->servers.end(), n.begin(), n.end()); d->cache = c; d->st.step = "Opening the stream"; }
 Session::~Session() { abort(); }
 void Session::abort() { std::lock_guard<std::mutex> g(d->m); d->gone = true; if (d->shown) d->shown->stop(); }
-bool Session::open(const std::atomic<bool> &c) { { std::lock_guard<std::mutex> g(d->m); if (d->st.ready) return true; } return d->open(c); }
+bool Session::open(const std::atomic<bool> &c) { std::lock_guard<std::mutex> o(d->opening); { std::lock_guard<std::mutex> g(d->m); if (d->st.ready || d->st.failed) return d->st.ready; } return d->open(c); } // may already be open, or on its way on another thread
 int64_t Session::size() const { return d->size; }
 bool Session::seekable() const { return !d->unpack; }
 std::string Session::name() const { return d->name; }

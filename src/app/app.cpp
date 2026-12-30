@@ -64,7 +64,7 @@ void Saver::put(const std::string &n, std::string t) { { std::lock_guard<std::mu
 static LibraryItem itemFrom(const json::Value &d) { LibraryItem i; i.raw = d; i.id = d["_id"].str(); i.type = d["type"].str(); i.name = d["name"].str(); i.poster = d["poster"].str(); i.posterShape = d["posterShape"].str("poster"); i.removed = d["removed"].boolean(); i.temp = d["temp"].boolean(); i.videoId = d["state"]["video_id"].str(); i.positionMs = d["state"]["timeOffset"].num(); i.durationMs = d["state"]["duration"].num(); return i; }
 static json::Value itemJson(const LibraryItem &i) { json::Value d = i.raw.isObject() ? i.raw : json::Value::object(), st = d["state"].isObject() ? d["state"] : json::Value::object(); d.set("_id", i.id); d.set("type", i.type); d.set("name", i.name); d.set("poster", i.poster); d.set("posterShape", i.posterShape); d.set("removed", i.removed); d.set("temp", i.temp); st.set("video_id", i.videoId); st.set("timeOffset", i.positionMs); st.set("duration", i.durationMs); d.set("state", st); return d; }
 void Store::load() {
-    auto s = readFile("settings.json"); set.upload = s["upload"].boolean(true); set.hwdec = s["hwdec"].boolean(true); set.peers = int(s["peers"].num(40)); set.subSize = int(s["subSize"].num(44)); set.subLang = s["subLang"].str("eng"); set.audioLang = s["audioLang"].str(); set.server = s["server"].str(); set.usenet = s["usenet"].str();
+    auto s = readFile("settings.json"); set.upload = s["upload"].boolean(true); set.hwdec = s["hwdec"].boolean(true); set.blend = s["blend"].boolean(false); bt::addKnownNodes(bt::fromHex(readFile("network.json")["dht"].str())); set.peers = int(s["peers"].num(40)); set.subSize = int(s["subSize"].num(44)); set.subLang = s["subLang"].str("eng"); set.audioLang = s["audioLang"].str(); set.server = s["server"].str(); set.usenet = s["usenet"].str();
     auto a = readFile("account.json"); account.authKey = a["authKey"].str(); account.email = a["email"].str();
     auto saved = readFile("addons.json"), shelf = readFile("library.json"); // named: a range-for would not keep a temporary alive
     for (auto &d : saved.items()) { Addon x; if (parseDescriptor(d, x)) addons.push_back(x); else { x = Addon(); x.descriptor = d; x.name = d["manifest"]["name"].str("Unsupported addon"); addons.push_back(x); } }
@@ -73,11 +73,12 @@ void Store::load() {
         LibraryItem x = itemFrom(now); auto *o = find(x.id); if (!o || o->raw["_mtime"].str() <= x.raw["_mtime"].str()) { if (o) library.erase(library.begin() + (o - library.data())); library.insert(library.begin(), x); } }
 }
 void Store::save() {
-    json::Value s, a, l = json::Value::array(), b = json::Value::array(); s.set("upload", set.upload); s.set("hwdec", set.hwdec); s.set("peers", set.peers); s.set("subSize", set.subSize); s.set("subLang", set.subLang); s.set("audioLang", set.audioLang); s.set("server", set.server); s.set("usenet", set.usenet);
+    json::Value s, a, l = json::Value::array(), b = json::Value::array(); s.set("upload", set.upload); s.set("hwdec", set.hwdec); s.set("blend", set.blend); s.set("peers", set.peers); s.set("subSize", set.subSize); s.set("subLang", set.subLang); s.set("audioLang", set.audioLang); s.set("server", set.server); s.set("usenet", set.usenet);
     a.set("authKey", account.authKey); a.set("email", account.email); for (auto &x : addons) l.push(x.descriptor);
     for (auto &i : library) b.push(itemJson(i));
     saver.put("settings.json", s.dump()); saver.put("account.json", a.dump()); saver.put("addons.json", l.dump()); saver.put("library.json", b.dump()); saver.put("resume.json", "");
 }
+void Store::saveNetwork() { std::string h; char b[3]; for (unsigned char c : bt::knownNodes()) { snprintf(b, sizeof b, "%02x", c); h += b; } if (h.empty()) return; json::Value v; v.set("dht", h); saver.put("network.json", v.dump()); } // public DHT contacts only, nothing about what was watched
 void Store::saveProgress(const LibraryItem &i) { saver.put("resume.json", itemJson(i).dump()); }
 // ---- slow frames
 void FrameLog::mark(int k) { uint64_t n = SDL_GetPerformanceCounter(); if (at) ms[k] += float(double(n - at) * 1000 / double(SDL_GetPerformanceFrequency())); at = n; }
@@ -103,7 +104,7 @@ void spinner(float x, float y, float r) { for (int i = 0; i < 8; i++) { float a 
 // ---- app
 bool App::init(std::string &err) {
     http::init(); store.load(); store.saver.start(); jobs.start(4); images.start(); bool small = platform::limitedMemory();
-    PlayerOptions o{small ? size_t(64) << 20 : size_t(384) << 20, small ? size_t(24) << 20 : size_t(96) << 20, store.set.upload, small ? std::min(20, store.set.peers) : store.set.peers, store.set.subLang, store.set.audioLang, store.set.subSize, store.set.hwdec};
+    PlayerOptions o{small ? size_t(64) << 20 : size_t(384) << 20, small ? size_t(24) << 20 : size_t(192) << 20, store.set.upload, small ? std::min(20, store.set.peers) : store.set.peers, store.set.subLang, store.set.audioLang, store.set.subSize, store.set.hwdec, store.set.blend, small};
     if (!player.init(o, err)) return false;
     rebuildTabs();
     if (store.addons.empty()) firstAddons();
@@ -117,7 +118,7 @@ void App::firstAddons() {
         [this, l] { fetchingFirst = false; if (store.addons.empty() && !l->empty()) { store.addons = *l; store.save(); addonRevision++; } });
 }
 void App::rebuildTabs() { tabs = {makeHome(), makeDiscover(), makeLibrary(), makeSearch(), makeAddons(), makeSettings()}; }
-void App::shutdown() { stack.clear(); pending.clear(); tabs.clear(); player.shutdown(); bt::waitForSessions(1500); jobs.stop(); images.stop(); store.save(); store.saver.stop(); }
+void App::shutdown() { stack.clear(); pending.clear(); tabs.clear(); player.shutdown(); bt::waitForSessions(1500); jobs.stop(); images.stop(); store.save(); store.saveNetwork(); store.saver.stop(); }
 void App::openDetail(const Meta &m) { push(makeDetail(m)); }
 void App::openStreams(const Meta &m, const std::string &v, const std::string &t) { push(makeStreams(m, v, t)); }
 void App::play(const Stream &s, const Meta &m, const std::string &vid, const std::string &title) {

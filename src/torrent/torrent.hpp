@@ -26,7 +26,7 @@ struct Config {
 #else
     Encryption encryption = Fallback, utp = Fallback; // utp: the same choice between TCP and uTP
 #endif
-    bool tcp = true;                 // off only in tests
+    bool tcp = true, remember = true; // off only in tests; remember: use the file list and peers of the last few torrents
 };
 struct Request {
     std::string hash;                       // 20 raw bytes
@@ -42,6 +42,7 @@ struct Stats {
     int64_t fileSize = 0, bufferedAhead = 0, downloaded = 0, uploaded = 0;
 };
 void waitForSessions(int ms); // before shutting the network down
+std::string knownNodes(); void addKnownNodes(const std::string &); // DHT contacts that answered, 6 bytes each, so the next search starts at once
 class Session {
 public:
     Session(Request r, Config c);

@@ -6,7 +6,7 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libnx/switch_rules
 APP_TITLE   := Foyerlight
 APP_AUTHOR  := Papux200
-APP_VERSION := 0.2.2
+APP_VERSION := 0.3.0
 # TEST=1 builds a scripted NRO for emulator runs, separate from the real one
 OUT   := build/switch$(if $(TEST),-test)
 NRO   := $(if $(TEST),build/foyerlight-test.nro,foyerlight.nro)

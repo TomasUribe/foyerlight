@@ -35,7 +35,7 @@ private:
     std::map<std::string, Item> items; std::vector<std::thread> threads; std::mutex m; std::condition_variable cv;
     struct Want { std::string url; int w, h; }; std::deque<Want> wants; std::deque<std::pair<std::string, Pixels>> decoded; bool quit = false; uint64_t frame = 1;
 };
-struct Settings { bool upload = true, hwdec = true; int peers = 40, subSize = 44; std::string subLang = "eng", audioLang = "", server, usenet; }; // usenet: nntp(s)://user:pass@host:port/connections
+struct Settings { bool upload = true, hwdec = true, blend = false; int peers = 40, subSize = 44; std::string subLang = "eng", audioLang = "", server, usenet; }; // usenet: nntp(s)://user:pass@host:port/connections
 // Writes files on its own thread: the SD card can take long enough to make the video skip.
 class Saver {
 public:
@@ -54,7 +54,7 @@ private:
 struct Store {
     Saver saver; void saveProgress(const LibraryItem &); // only this title, small enough to do during a video
     Settings set; Account account; std::vector<Addon> addons; std::vector<LibraryItem> library;
-    void load(); void save(); LibraryItem *find(const std::string &id);
+    void load(); void save(); void saveNetwork(); LibraryItem *find(const std::string &id);
 };
 struct Screen {
     std::shared_ptr<int> life = std::make_shared<int>(0);

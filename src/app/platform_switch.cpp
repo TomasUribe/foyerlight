@@ -20,12 +20,13 @@ bool init(std::string &err) {
     logFile = freopen("sdmc:/config/foyerlight/log.txt", "w", stderr); if (logFile) setvbuf(stderr, nullptr, _IOLBF, 1024);
     freopen("sdmc:/config/foyerlight/mpv.txt", "w", stdout); setvbuf(stdout, nullptr, _IOLBF, 1024);
     u32 hv = hosversionGet(); fprintf(stderr, "Foyerlight on firmware %u.%u.%u, %s mode\n", HOSVER_MAJOR(hv), HOSVER_MINOR(hv), HOSVER_MICRO(hv), limitedMemory() ? "applet" : "application");
-    sslInitialize(3); // mpv's https streams use it without starting it
+    for (u32 n : {4u, 3u}) { Result r = sslInitialize(n); fprintf(stderr, "TLS with %u sessions: 0x%x\n", n, r); if (R_SUCCEEDED(r)) break; } // mpv's https streams use it without starting it; more sessions let several secure connections open at once
     romfsInit(); plInitialize(PlServiceType_User);
     SocketInitConfig c = *socketGetDefaultInitConfig(); Result rc = 1;
-    c.tcp_tx_buf_size = 0x8000; c.tcp_rx_buf_size = 0x10000; c.tcp_tx_buf_max_size = 0x20000; c.tcp_rx_buf_max_size = 0x40000; c.sb_efficiency = 8;
+    c.tcp_tx_buf_size = 0x8000; c.tcp_rx_buf_size = 0x10000; c.tcp_tx_buf_max_size = 0x20000; c.sb_efficiency = 8;
     u32 small = c.udp_rx_buf_size; // uTP video data shares one UDP socket, so ask for more room first
-    for (u32 n : {8u, 7u, 4u, 3u}) { c.udp_rx_buf_size = n == 8 ? 0x20000 : small; c.num_bsd_sessions = n == 7 ? 8 : n; rc = socketInitialize(&c); fprintf(stderr, "sockets with %u sessions, %u KB for UDP: 0x%x\n", c.num_bsd_sessions, c.udp_rx_buf_size >> 10, rc); if (R_SUCCEEDED(rc)) break; }
+    for (u32 n : {9u, 8u, 7u, 4u, 3u}) { bool wide = n == 9; if (wide && limitedMemory()) continue; if (wide) n = 8; c.tcp_rx_buf_max_size = wide ? 0x100000 : 0x40000; // how much may be on its way on one connection: this caps the speed of distant servers
+        c.udp_rx_buf_size = n == 8 ? 0x20000 : small; c.num_bsd_sessions = n == 7 ? 8 : n; rc = socketInitialize(&c); fprintf(stderr, "sockets with %u sessions, %u KB for UDP, up to %u KB per connection: 0x%x\n", c.num_bsd_sessions, c.udp_rx_buf_size >> 10, c.tcp_rx_buf_max_size >> 10, rc); if (R_SUCCEEDED(rc)) break; }
     if (R_FAILED(rc)) rc = socketInitializeDefault();
     if (R_FAILED(rc)) { err = "Networking could not start"; return false; }
     padConfigureInput(1, HidNpadStyleSet_NpadStandard); padInitializeDefault(&pad); hidInitializeTouchScreen();

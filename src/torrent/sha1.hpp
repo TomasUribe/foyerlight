@@ -2,8 +2,14 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#ifdef __SWITCH__
+extern "C" void sha1CalculateHash(void *dst, const void *src, size_t size); // libnx, uses the CPU's SHA instructions
+#endif
 namespace bt {
 inline std::string sha1(const void *data, size_t len) {
+#ifdef __SWITCH__
+    std::string fast(20, 0); sha1CalculateHash(&fast[0], data, len); return fast;
+#else
     uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
     auto rol = [](uint32_t v, int n) { return v << n | v >> (32 - n); };
     auto block = [&](const uint8_t *p) {
@@ -28,5 +34,6 @@ inline std::string sha1(const void *data, size_t len) {
     std::string o(20, 0);
     for (int i = 0; i < 20; i++) o[i] = char(h[i / 4] >> (24 - 8 * (i % 4)));
     return o;
+#endif
 }
 }
