@@ -20,6 +20,7 @@ bool init(std::string &err) {
     logFile = freopen("sdmc:/config/foyerlight/log.txt", "w", stderr); if (logFile) setvbuf(stderr, nullptr, _IOLBF, 1024);
     freopen("sdmc:/config/foyerlight/mpv.txt", "w", stdout); setvbuf(stdout, nullptr, _IOLBF, 1024);
     u32 hv = hosversionGet(); fprintf(stderr, "Foyerlight on firmware %u.%u.%u, %s mode\n", HOSVER_MAJOR(hv), HOSVER_MINOR(hv), HOSVER_MICRO(hv), limitedMemory() ? "applet" : "application");
+    sslInitialize(3); // mpv's https streams use it without starting it
     romfsInit(); plInitialize(PlServiceType_User);
     SocketInitConfig c = *socketGetDefaultInitConfig(); Result rc = 1;
     c.tcp_tx_buf_size = 0x8000; c.tcp_rx_buf_size = 0x10000; c.tcp_tx_buf_max_size = 0x20000; c.tcp_rx_buf_max_size = 0x40000; c.sb_efficiency = 8;
@@ -33,7 +34,7 @@ bool init(std::string &err) {
 #endif
     return true;
 }
-void shutdown() { keepAwake(false); socketExit(); plExit(); romfsExit(); }
+void shutdown() { keepAwake(false); socketExit(); sslExit(); plExit(); romfsExit(); }
 static bool alive = true;
 static void capLogs() { // both logs restart with every launch; a very long session must not grow them without end either
     static unsigned n = 0; if (++n % 600) return;

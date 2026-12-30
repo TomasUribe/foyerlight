@@ -229,6 +229,37 @@ std::vector<Subtitle> fetchSubtitles(const Addon &a, const std::string &type, co
     return out;
 }
 
+static void putUtf8(std::string &o, uint32_t c) {
+    if (c < 0x80) o += char(c); else if (c < 0x800) { o += char(0xC0 | c >> 6); o += char(0x80 | (c & 63)); }
+    else if (c < 0x10000) { o += char(0xE0 | c >> 12); o += char(0x80 | (c >> 6 & 63)); o += char(0x80 | (c & 63)); }
+    else { o += char(0xF0 | c >> 18); o += char(0x80 | (c >> 12 & 63)); o += char(0x80 | (c >> 6 & 63)); o += char(0x80 | (c & 63)); }
+}
+static bool isUtf8(const std::string &s) {
+    for (size_t i = 0; i < s.size();) { unsigned char c = (unsigned char)s[i]; size_t n = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+        if (!n || i + n > s.size()) return false; for (size_t k = 1; k < n; k++) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false; i += n; }
+    return true;
+}
+std::string subtitleUtf8(const std::string &s) {
+    auto u = [&](size_t i) { return uint32_t((unsigned char)s[i]); }; std::string o;
+    if (s.size() >= 2 && ((u(0) == 0xFF && u(1) == 0xFE) || (u(0) == 0xFE && u(1) == 0xFF))) {
+        size_t hi = u(0) == 0xFF ? 1 : 0; auto at = [&](size_t i) { return u(i + hi) << 8 | u(i + 1 - hi); };
+        for (size_t i = 2; i + 1 < s.size(); i += 2) { uint32_t c = at(i); if (c >= 0xD800 && c < 0xDC00 && i + 3 < s.size()) { uint32_t d = at(i + 2); if (d >= 0xDC00 && d < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i += 2; } } putUtf8(o, c >= 0xD800 && c < 0xE000 ? 0xFFFD : c); }
+        return o;
+    }
+    if (s.compare(0, 3, "\xEF\xBB\xBF") == 0) return s.substr(3);
+    if (isUtf8(s)) return s;
+    static const uint16_t win[32] = {0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178};
+    for (unsigned char c : s) putUtf8(o, c >= 0x80 && c < 0xA0 ? win[c - 0x80] : c); // Windows-1252, the usual one for old files
+    return o;
+}
+bool fetchSubtitleText(const std::string &url, std::string &out, std::string &err) {
+    auto r = http::get(url, 25, 8u << 20); if (!r.status) { err = r.error; return false; }
+    if (!r.ok()) { err = "HTTP " + std::to_string(r.status); return false; }
+    out = subtitleUtf8(r.body); auto p = out.find_first_not_of(" \t\r\n"); std::string head = p == std::string::npos ? "" : out.substr(p, 9); for (auto &c : head) c = char(tolower((unsigned char)c));
+    if (head.empty() || head.compare(0, 5, "<html") == 0 || head == "<!doctype" || out.find('\0') != std::string::npos) { err = "not a subtitle file"; return false; }
+    return true;
+}
+
 // ---- account -------------------------------------------------------------
 bool Account::call(const std::string &method, Value body, Value &result, std::string &err) {
     auto r = http::postJson(kApi + method, body.dump()); Value v;

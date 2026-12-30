@@ -5,6 +5,7 @@
 #include "../torrent/torrent.hpp"
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 struct Track { int id; std::string type, title, lang; bool selected; };
@@ -18,11 +19,12 @@ public:
     void pump();                    // handle mpv events; call every frame
     void render(int fbW, int fbH);
     void swapped();
-    void togglePause(); void seekTo(double sec); void setTrack(const std::string &type, int id); void addSubtitle(const std::string &url, const std::string &title, const std::string &lang);
+    void togglePause(); void seekTo(double sec); void setTrack(const std::string &type, int id); void addSubtitle(const std::string &text, const std::string &title, const std::string &lang); // the file itself, already downloaded
     void setSubDelay(double sec);
     void liftSubtitles(bool up);    // keep them clear of the on-screen controls
-    bool active = false, paused = false, buffering = true, ended = false, failed = false, started = false;
-    double pos = 0, dur = 0, cached = 0, subDelay = 0; std::string error, codec, decoder; std::vector<Track> tracks;
+    bool active = false, paused = false, buffering = true, ended = false, failed = false, started = false, subFailed = false;
+    double pos = 0, dur = 0, cached = 0, subDelay = 0; std::string error, codec, decoder; std::vector<Track> tracks; int64_t dropped = 0;
+    std::string timing();            // mpv's own frame counters, for the log
     std::vector<std::string> newsServers;    // the user's own, tried after the ones an addon names
     bool archive() const { return bool(files); }
     bool canSeek() const { return !files || !files->status().ready || files->seekable(); }
@@ -32,5 +34,6 @@ public:
 private:
     bool lifted = false; PlayerOptions opt{}; void *mpv = nullptr, *ctx = nullptr;
     std::shared_ptr<media::Session> files; std::shared_ptr<bt::Session> session; std::shared_ptr<std::atomic<bool>> cancel;
-    friend struct TorrentIo;
+    std::mutex subGate; std::vector<std::shared_ptr<const std::string>> subTexts; // read by mpv through foyersub://N
+    friend struct TorrentIo; friend struct SubtitleIo;
 };

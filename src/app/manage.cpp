@@ -98,12 +98,12 @@ struct SettingsScreen : Screen {
     }
     void input(In &in) override { auto r = rows(); int n = int(r.size()); if (in.left) app.leaveToRail(); if (in.up && sel) sel--; if (in.down && sel < n - 1) sel++; if (in.a) r[size_t(sel)].act(); }
     std::vector<std::pair<std::string, std::string>> hints() override { return {{"A", "Change"}}; }
-    void draw() override { gfx::text("Settings", 172, 56, 46, INK, true); auto r = rows(); for (size_t i = 0; i < r.size(); i++) { Rect q{172, 142 + float(i) * 92, 1690, 84}; bool f = int(i) == sel && !app.railFocused(); gfx::rect(q, f ? PANEL2 : PANEL, 18); if (f) gfx::outline(q, AMBER, 4, 18); gfx::text(r[i].name, 204, q.y + (r[i].help.empty() ? 25.f : 11.f), 28, INK, true); gfx::text(r[i].help, 204, q.y + 48, 21, DIM, false, gfx::Left, 1180); gfx::text(r[i].value, 1830, q.y + 27, 27, AMBER, false, gfx::Right, 460); auto a = r[i].act; app.hot(q, [this, i, a] { sel = int(i); a(); }); } gfx::text("Foyerlight 0.2.1. An independent player for Stremio addons, not made by Stremio.", 172, 992, 22, DIM); }
+    void draw() override { gfx::text("Settings", 172, 56, 46, INK, true); auto r = rows(); for (size_t i = 0; i < r.size(); i++) { Rect q{172, 142 + float(i) * 92, 1690, 84}; bool f = int(i) == sel && !app.railFocused(); gfx::rect(q, f ? PANEL2 : PANEL, 18); if (f) gfx::outline(q, AMBER, 4, 18); gfx::text(r[i].name, 204, q.y + (r[i].help.empty() ? 25.f : 11.f), 28, INK, true); gfx::text(r[i].help, 204, q.y + 48, 21, DIM, false, gfx::Left, 1180); gfx::text(r[i].value, 1830, q.y + 27, 27, AMBER, false, gfx::Right, 460); auto a = r[i].act; app.hot(q, [this, i, a] { sel = int(i); a(); }); } gfx::text("Foyerlight 0.2.2. An independent player for Stremio addons, not made by Stremio.", 172, 992, 22, DIM); }
 };
 ScreenP makeSettings() { return std::make_shared<SettingsScreen>(); }
 
 struct PlayerScreen : Screen {
-    Stream s; std::string url; Meta m; std::string vid, title, err; float idle = 0, lastSave = 0; bool begun = false, left = false, finding = false, subsTried = false; std::vector<Subtitle> subs;
+    Stream s; std::string url; Meta m; std::string vid, title, err; float idle = 0, lastSave = 0; bool begun = false, left = false, finding = false, subsTried = false; std::vector<Subtitle> subs; std::deque<Subtitle> tryNext; int subJob = 0; bool subAsked = false;
     PlayerScreen(const Stream &a, std::string u, const Meta &b, std::string v, std::string t) : s(a), url(std::move(u)), m(b), vid(std::move(v)), title(std::move(t)) {}
     ~PlayerScreen() override { platform::keepAwake(false); }
     bool video() const override { return true; }
@@ -111,9 +111,18 @@ struct PlayerScreen : Screen {
         if (begun) return; begun = true; platform::keepAwake(true); double at = 0; auto *i = app.store.find(m.id); if (i && i->videoId == vid && (i->durationMs <= 0 || i->positionMs < i->durationMs * .95)) at = i->positionMs / 1000;
         app.player.play(s, url, at, err); lastSave = app.time;
         for (auto &x : s.subtitles) subs.push_back({"", x.second, x.first});
-        auto out = std::make_shared<std::vector<Subtitle>>(); auto l = app.store.addons; std::string t = m.type, v = vid; Stream st = s;
-        app.jobs.run(life, [=] { for (auto &a : l) if (a.supports("subtitles", t, v)) for (auto &x : fetchSubtitles(a, t, v, st)) out->push_back(x); }, [=] { subs.insert(subs.end(), out->begin(), out->end()); });
+        std::string t = m.type, v = vid; Stream st = s;
+        for (auto &a : app.store.addons) if (a.supports("subtitles", t, v)) { auto out = std::make_shared<std::vector<Subtitle>>(); // each on its own, so a slow addon doesn't hold up the others
+            app.jobs.run(life, [=] { *out = fetchSubtitles(a, t, v, st); }, [=] { fprintf(stderr, "subtitles: %zu found\n", out->size()); subs.insert(subs.end(), out->begin(), out->end()); }); }
     }
+    // The app downloads subtitle files itself and hands mpv the text. Without a choice by the user, a broken file leads to the next match.
+    void loadSubtitle(const Subtitle &x, bool asked) {
+        if (asked) tryNext.clear(); subAsked = asked; int job = ++subJob; auto text = std::make_shared<std::string>(), e = std::make_shared<std::string>(); auto ok = std::make_shared<bool>(false);
+        app.jobs.run(life, [=] { *ok = fetchSubtitleText(x.url, *text, *e); }, [=] {
+            if (left || job != subJob) return; // something else was chosen meanwhile
+            if (*ok) app.player.addSubtitle(*text, langName(x.lang), x.lang); else { fprintf(stderr, "subtitles: %s\n", e->c_str()); subtitleFailed(); } });
+    }
+    void subtitleFailed() { if (!tryNext.empty()) { Subtitle n = tryNext.front(); tryNext.pop_front(); loadSubtitle(n, false); } else app.toast(subAsked ? "These subtitles could not be loaded. Try another one." : "Subtitles could not be loaded. Press X to pick others."); }
     const Video *next() { for (size_t i = 0; i + 1 < m.videos.size(); i++) if (m.videos[i].id == vid && m.videos[i + 1].season) return &m.videos[i + 1]; return nullptr; }
     void save(bool push) {
         auto &p = app.player; if (!p.started || p.dur < 60 || p.pos < 5) return; auto *i = app.store.find(m.id); LibraryItem x; if (i) x = *i; else { x.removed = x.temp = true; }
@@ -121,15 +130,15 @@ struct PlayerScreen : Screen {
         if (p.pos > p.dur * .93) { if (auto *n = next()) { x.videoId = n->id; x.positionMs = 1; x.durationMs = 0; } else x.positionMs = 0; }
         app.saveLibraryItem(x, push); lastSave = app.time;
     }
-    void leave() { if (left) return; left = true; save(true); app.player.stop(); platform::keepAwake(false); app.pop(); }
+    void leave() { if (left) return; left = true; save(true); app.frames.report(); app.player.stop(); platform::keepAwake(false); app.pop(); }
     void playNext() { // same addon and release group when possible, otherwise let the user pick
         const Video *n = next(); if (!n || finding) return; finding = true; save(true); Video v = *n; std::string t = "S" + std::to_string(v.season) + " E" + std::to_string(v.episode) + "  " + v.title; auto l = app.store.addons; auto pick = std::make_shared<Stream>(); std::string ty = m.type, from = s.addon, grp = s.bingeGroup;
-        app.jobs.run(life, [=] { std::string e; if (!grp.empty()) for (auto &a : l) if (a.name == from && a.supports("stream", ty, v.id)) for (auto &x : fetchStreams(a, ty, v.id, e)) if (x.bingeGroup == grp && pick->kind == Stream::Unknown) *pick = x; }, [=] { left = true; app.player.stop(); app.pop(); if (pick->kind != Stream::Unknown) app.play(*pick, m, v.id, t); else app.openStreams(m, v.id, t); });
+        app.jobs.run(life, [=] { std::string e; if (!grp.empty()) for (auto &a : l) if (a.name == from && a.supports("stream", ty, v.id)) for (auto &x : fetchStreams(a, ty, v.id, e)) if (x.bingeGroup == grp && pick->kind == Stream::Unknown) *pick = x; }, [=] { left = true; app.frames.report(); app.player.stop(); app.pop(); if (pick->kind != Stream::Unknown) app.play(*pick, m, v.id, t); else app.openStreams(m, v.id, t); });
     }
     void trackMenu(const std::string &type) {
-        std::vector<Option> o; bool sub = type == "sub"; int n = 0; bool any = false; for (auto &t : app.player.tracks) if (t.type == type) any |= t.selected; if (sub) o.push_back({"Off", "", [] { app.player.setTrack("sub", 0); }, !any});
-        for (auto &t : app.player.tracks) if (t.type == type) { int id = t.id; n++; o.push_back({t.title.empty() ? t.lang.empty() ? "Track " + std::to_string(n) : langName(t.lang) : t.title, t.title.empty() ? "" : langName(t.lang), [type, id] { app.player.setTrack(type, id); }, t.selected}); }
-        if (sub) { std::string want = app.store.set.subLang; std::vector<Subtitle> l = subs; std::stable_sort(l.begin(), l.end(), [&](const Subtitle &a, const Subtitle &b) { bool x = canon(a.lang) == want, y = canon(b.lang) == want; return x != y ? x : langName(a.lang) < langName(b.lang); }); std::string prev; int k = 0; for (auto &x : l) { std::string nm = langName(x.lang); k = nm == prev ? k + 1 : 1; prev = nm; if (k > 8) continue; o.push_back({nm, "Addon " + std::to_string(k), [x, nm] { app.player.addSubtitle(x.url, nm, x.lang); app.toast("Loading " + nm + " subtitles"); }}); }
+        std::vector<Option> o; bool sub = type == "sub"; int n = 0; bool any = false; for (auto &t : app.player.tracks) if (t.type == type) any |= t.selected; if (sub) o.push_back({"Off", "", [this] { subJob++; tryNext.clear(); app.player.setTrack("sub", 0); }, !any});
+        for (auto &t : app.player.tracks) if (t.type == type) { int id = t.id; n++; o.push_back({t.title.empty() ? t.lang.empty() ? "Track " + std::to_string(n) : langName(t.lang) : t.title, t.title.empty() ? "" : langName(t.lang), [this, sub, type, id] { if (sub) { subJob++; tryNext.clear(); } app.player.setTrack(type, id); }, t.selected}); }
+        if (sub) { std::string want = app.store.set.subLang; std::vector<Subtitle> l = subs; std::stable_sort(l.begin(), l.end(), [&](const Subtitle &a, const Subtitle &b) { bool x = canon(a.lang) == want, y = canon(b.lang) == want; return x != y ? x : langName(a.lang) < langName(b.lang); }); std::string prev; int k = 0; for (auto &x : l) { std::string nm = langName(x.lang); k = nm == prev ? k + 1 : 1; prev = nm; if (k > 8) continue; o.push_back({nm, "Addon " + std::to_string(k), [this, x, nm] { loadSubtitle(x, true); app.toast("Loading " + nm + " subtitles"); }}); }
             if (any) { double d = app.player.subDelay; o.push_back({"Show subtitles earlier", "0.5 s", [d] { app.player.setSubDelay(d - .5); }}); o.push_back({"Show subtitles later", "0.5 s", [d] { app.player.setSubDelay(d + .5); }}); } }
         if (o.empty()) { app.toast("This video has a single audio track"); return; } app.push(makePicker(sub ? "Subtitles" : "Audio", o));
     }
@@ -146,7 +155,8 @@ struct PlayerScreen : Screen {
             gfx::rect({0, 0, 1920, 1080}, BG); if (!m.background.empty()) app.images.draw(m.background, {0, 0, 1920, 1080}, 0, .3f); gfx::text(m.name, 960, 370, 48, INK, true, gfx::Center, 1500); gfx::text(title, 960, 440, 28, AMBER, false, gfx::Center, 1500); spinner(960, 570, 40);
             std::string l = "Opening the stream"; if (p.archive()) { auto t = p.archiveStatus(); l = t.step + (t.ready && t.rate > 1000 ? " at " + sizeText(t.rate) + "/s" : ""); } if (p.torrent()) { auto t = p.torrentStats(); l = !t.connected ? "Looking for peers, " + std::to_string(t.known) + " found" : !t.metadata ? "Reading the torrent from " + std::to_string(t.connected) + " peers" : "Buffering from " + std::to_string(t.connected) + " peers at " + sizeText(t.downRate) + "/s"; } gfx::text(l, 960, 660, 28, DIM, false, gfx::Center); gfx::text("B  Cancel", 1880, 1032, 24, DIM, false, gfx::Right); return;
         }
-        if (!subsTried && !subs.empty() && !app.store.set.subLang.empty() && !p.tracks.empty()) { subsTried = true; bool has = false; for (auto &t : p.tracks) has |= t.type == "sub" && canon(t.lang) == app.store.set.subLang; if (!has) for (auto &x : subs) if (canon(x.lang) == app.store.set.subLang) { p.addSubtitle(x.url, langName(x.lang), x.lang); break; } }
+        if (!subsTried && !subs.empty() && !app.store.set.subLang.empty() && !p.tracks.empty()) { subsTried = true; bool has = false; for (auto &t : p.tracks) has |= t.type == "sub" && canon(t.lang) == app.store.set.subLang; if (!has) { for (auto &x : subs) if (canon(x.lang) == app.store.set.subLang && tryNext.size() < 4) tryNext.push_back(x); if (tryNext.empty()) subsTried = false; else { Subtitle x = tryNext.front(); tryNext.pop_front(); loadSubtitle(x, false); } } }
+        if (p.subFailed) { p.subFailed = false; subtitleFailed(); }
         if (app.time - lastSave > 60) save(false);
         if (p.ended && !finding) { if (next()) playNext(); else leave(); return; }
         if (p.buffering || finding) spinner(960, 520, 46);

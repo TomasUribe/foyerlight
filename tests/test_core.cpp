@@ -7,6 +7,9 @@ static int fails = 0;
 #define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); fails++; } } while (0)
 static json::Value J(const char *s) { json::Value v; CHECK(json::parse(s, v)); return v; }
 int main(int argc, char **argv) {
+    CHECK(subtitleUtf8("\xEF\xBB\xBFhi") == "hi" && subtitleUtf8("\xC3\xB1") == "\xC3\xB1" && subtitleUtf8("a\xF1o \x93") == "a\xC3\xB1o \xE2\x80\x9C");
+    CHECK(subtitleUtf8(std::string("\xFF\xFE\xF1\0\x3D\xD8\x00\xDE", 8)) == "\xC3\xB1\xF0\x9F\x98\x80" && subtitleUtf8(std::string("\xFE\xFF\0\xF1", 4)) == "\xC3\xB1");
+    { std::string t, e; CHECK(!fetchSubtitleText("http://127.0.0.1:9/x", t, e) && !e.empty()); }
     json::Value v;
     CHECK(json::parse(R"({"a":[1,2.5,"\u00e9\ud83c\udfac"],"b":null})", v));
     CHECK(v["a"].items()[2].str() == "\xC3\xA9\xF0\x9F\x8E\xAC"); CHECK(v["x"]["y"].isNull());
@@ -42,6 +45,7 @@ int main(int argc, char **argv) {
         auto cat = fetchCatalog(c, c.catalogs[0], {}, err); printf("live catalog: %zu %s\n", cat.size(), err.c_str()); CHECK(!cat.empty());
         cat = fetchCatalog(c, c.catalogs[0], {{"search", "sintel"}}, err); CHECK(!cat.empty());
         Meta mm; CHECK(fetchMeta({c}, "movie", "tt1727587", mm, err)); printf("live meta: %s (%s)\n", mm.name.c_str(), mm.releaseInfo.c_str());
+        { std::string t, e; auto l = fetchSubtitles(o, "movie", "tt0133093", Stream()); CHECK(!l.empty() && fetchSubtitleText(l[0].url, t, e) && t.find("-->") != std::string::npos); }
         printf("live subtitles: %zu\n", fetchSubtitles(o, "movie", "tt1727587", Stream()).size());
         size_t n = 0; for (auto &k : c.addonCatalogs) if (k.id == "community") { n = fetchAddonCatalog(c, k, err).size(); break; }
         printf("live community addons: %zu %s\n", n, err.c_str()); CHECK(n > 0);

@@ -23,11 +23,11 @@ int main(int, char **) {
     Uint64 last = SDL_GetPerformanceCounter(); bool quit = false;
     while (platform::running() && !quit) {
         Uint64 n = SDL_GetPerformanceCounter(); app.dt = std::min(0.1f, float(double(n - last) / double(SDL_GetPerformanceFrequency()))); app.time += app.dt; last = n;
-        In in; platform::poll(in);
+        In in; platform::poll(in); if (ok) app.frames.mark(4);
         if (ok) { app.frame(in, w, h); if (in.plus && !app.player.active) quit = true; }
         else { gfx::begin(w, h, true); gfx::text("Foyerlight could not start", 960, 460, 44, INK, true, gfx::Center); gfx::text(err, 960, 530, 28, DIM, false, gfx::Center); gfx::text("Press + to exit", 960, 600, 28, DIM, false, gfx::Center); gfx::end(); quit = in.plus; }
         std::string s = platform::scriptedShot(); if (!s.empty()) gfx::screenshot(s, w, h);
-        SDL_GL_SwapWindow(win); if (ok) app.player.swapped();
+        SDL_GL_SwapWindow(win); if (ok) { app.player.swapped(); app.frames.mark(3); app.frames.next(app.player); }
     }
     if (ok) app.shutdown();
     SDL_GL_DeleteContext(gl); SDL_DestroyWindow(win); SDL_Quit(); platform::shutdown(); return 0;

@@ -22,7 +22,7 @@ The screenshots show a demo catalog. Foyerlight comes with no films, series or s
 |---|---|
 | Catalogs, search, genres, paging, details, episodes | Yes |
 | Subtitles, addon lists, installing by address | Yes |
-| Direct links (HTTP, HLS if the build's FFmpeg can read it), custom request headers | Yes |
+| Direct links (HTTP, HTTPS, HLS), custom request headers | Yes |
 | Torrents (info hash, magnet, trackers, DHT, peer exchange, encrypted peers, uTP) | Yes, on the console itself |
 | YouTube streams | Through a Stremio streaming server on a computer, or the console's browser |
 | Web page links and addon setup pages | Opened in the console's browser (full-memory mode only) |

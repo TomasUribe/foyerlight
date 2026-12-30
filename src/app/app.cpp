@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "../core/http.hpp"
+#include <SDL.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -49,21 +50,49 @@ static json::Value readFile(const std::string &n) {
     if (get(t, w)) { remove(p.c_str()); rename(t.c_str(), p.c_str()); return w; } // power was cut between the two steps of writeFile
     remove(t.c_str()); return json::Value();
 }
-static void writeFile(const std::string &n, const json::Value &v) { // write aside, then swap, so a power cut cannot leave half a file
-    std::string p = platform::dataDir() + n, t = p + ".part"; { std::ofstream f(t, std::ios::binary); f << v.dump(); if (!f.good()) { fprintf(stderr, "could not write %s\n", t.c_str()); return; } } remove(p.c_str()); rename(t.c_str(), p.c_str());
+static bool writeFile(const std::string &n, const std::string &v) { // write aside, then swap, so a power cut cannot leave half a file
+    std::string p = platform::dataDir() + n, t = p + ".part"; { std::ofstream f(t, std::ios::binary); f << v; f.close(); if (!f.good()) { fprintf(stderr, "could not write %s\n", t.c_str()); return false; } } remove(p.c_str()); return rename(t.c_str(), p.c_str()) == 0;
 }
+void Saver::start() {
+    thread = std::thread([this] { for (;;) { std::pair<std::string, std::string> f; { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return quit || !todo.empty(); }); if (todo.empty()) return; f = std::move(todo.front()); todo.pop_front(); }
+        size_t h = std::hash<std::string>()(f.second); auto it = last.find(f.first); if (it != last.end() && it->second == h) continue; // unchanged
+        if (f.second.empty()) remove((platform::dataDir() + f.first).c_str()); else if (!writeFile(f.first, f.second)) continue;
+        last[f.first] = h; } });
+}
+void Saver::stop() { { std::lock_guard<std::mutex> g(m); quit = true; } cv.notify_all(); if (thread.joinable()) thread.join(); }
+void Saver::put(const std::string &n, std::string t) { { std::lock_guard<std::mutex> g(m); todo.erase(std::remove_if(todo.begin(), todo.end(), [&](const std::pair<std::string, std::string> &x) { return x.first == n; }), todo.end()); todo.push_back({n, std::move(t)}); } cv.notify_one(); }
+static LibraryItem itemFrom(const json::Value &d) { LibraryItem i; i.raw = d; i.id = d["_id"].str(); i.type = d["type"].str(); i.name = d["name"].str(); i.poster = d["poster"].str(); i.posterShape = d["posterShape"].str("poster"); i.removed = d["removed"].boolean(); i.temp = d["temp"].boolean(); i.videoId = d["state"]["video_id"].str(); i.positionMs = d["state"]["timeOffset"].num(); i.durationMs = d["state"]["duration"].num(); return i; }
+static json::Value itemJson(const LibraryItem &i) { json::Value d = i.raw.isObject() ? i.raw : json::Value::object(), st = d["state"].isObject() ? d["state"] : json::Value::object(); d.set("_id", i.id); d.set("type", i.type); d.set("name", i.name); d.set("poster", i.poster); d.set("posterShape", i.posterShape); d.set("removed", i.removed); d.set("temp", i.temp); st.set("video_id", i.videoId); st.set("timeOffset", i.positionMs); st.set("duration", i.durationMs); d.set("state", st); return d; }
 void Store::load() {
     auto s = readFile("settings.json"); set.upload = s["upload"].boolean(true); set.hwdec = s["hwdec"].boolean(true); set.peers = int(s["peers"].num(40)); set.subSize = int(s["subSize"].num(44)); set.subLang = s["subLang"].str("eng"); set.audioLang = s["audioLang"].str(); set.server = s["server"].str(); set.usenet = s["usenet"].str();
     auto a = readFile("account.json"); account.authKey = a["authKey"].str(); account.email = a["email"].str();
     auto saved = readFile("addons.json"), shelf = readFile("library.json"); // named: a range-for would not keep a temporary alive
     for (auto &d : saved.items()) { Addon x; if (parseDescriptor(d, x)) addons.push_back(x); else { x = Addon(); x.descriptor = d; x.name = d["manifest"]["name"].str("Unsupported addon"); addons.push_back(x); } }
-    for (auto &d : shelf.items()) { LibraryItem i; i.raw = d; i.id = d["_id"].str(); i.type = d["type"].str(); i.name = d["name"].str(); i.poster = d["poster"].str(); i.posterShape = d["posterShape"].str("poster"); i.removed = d["removed"].boolean(); i.temp = d["temp"].boolean(); i.videoId = d["state"]["video_id"].str(); i.positionMs = d["state"]["timeOffset"].num(); i.durationMs = d["state"]["duration"].num(); library.push_back(i); }
+    for (auto &d : shelf.items()) library.push_back(itemFrom(d));
+    auto now = readFile("resume.json"); if (now.isObject() && !now["_id"].str().empty()) { // the video that was playing when the app last stopped without saving everything
+        LibraryItem x = itemFrom(now); auto *o = find(x.id); if (!o || o->raw["_mtime"].str() <= x.raw["_mtime"].str()) { if (o) library.erase(library.begin() + (o - library.data())); library.insert(library.begin(), x); } }
 }
 void Store::save() {
     json::Value s, a, l = json::Value::array(), b = json::Value::array(); s.set("upload", set.upload); s.set("hwdec", set.hwdec); s.set("peers", set.peers); s.set("subSize", set.subSize); s.set("subLang", set.subLang); s.set("audioLang", set.audioLang); s.set("server", set.server); s.set("usenet", set.usenet);
     a.set("authKey", account.authKey); a.set("email", account.email); for (auto &x : addons) l.push(x.descriptor);
-    for (auto &i : library) { json::Value d = i.raw.isObject() ? i.raw : json::Value::object(), st = d["state"].isObject() ? d["state"] : json::Value::object(); d.set("_id", i.id); d.set("type", i.type); d.set("name", i.name); d.set("poster", i.poster); d.set("posterShape", i.posterShape); d.set("removed", i.removed); d.set("temp", i.temp); st.set("video_id", i.videoId); st.set("timeOffset", i.positionMs); st.set("duration", i.durationMs); d.set("state", st); b.push(d); }
-    writeFile("settings.json", s); writeFile("account.json", a); writeFile("addons.json", l); writeFile("library.json", b);
+    for (auto &i : library) b.push(itemJson(i));
+    saver.put("settings.json", s.dump()); saver.put("account.json", a.dump()); saver.put("addons.json", l.dump()); saver.put("library.json", b.dump()); saver.put("resume.json", "");
+}
+void Store::saveProgress(const LibraryItem &i) { saver.put("resume.json", itemJson(i).dump()); }
+// ---- slow frames
+void FrameLog::mark(int k) { uint64_t n = SDL_GetPerformanceCounter(); if (at) ms[k] += float(double(n - at) * 1000 / double(SDL_GetPerformanceFrequency())); at = n; }
+void FrameLog::next(const Player &p) {
+    float all = 0; for (float x : ms) all += x;
+    if (p.active && p.started && !p.paused && !p.buffering) { frames++;
+        if (all > 45) { slowCount++; if (slow.size() < 60) { Slow x{p.pos, {}}; std::copy(ms, ms + 5, x.ms); slow.push_back(x); } }
+        if (p.dropped > seen && drops.size() < 200) drops.push_back(p.pos); }
+    seen = p.dropped; std::fill(ms, ms + 5, 0.f);
+}
+void FrameLog::report() {
+    fprintf(stderr, "playback: %u screen refreshes, %u slow; %s\n", frames, slowCount, app.player.timing().c_str());
+    for (auto &x : slow) fprintf(stderr, "  slow at %s: events %.0f, video %.0f, interface %.0f, screen %.0f, input %.0f ms\n", clockText(x.pos).c_str(), x.ms[0], x.ms[1], x.ms[2], x.ms[3], x.ms[4]);
+    std::string l; for (double d : drops) l += " " + clockText(d); if (!l.empty()) fprintf(stderr, "  skipped frames at%s\n", l.c_str());
+    slow.clear(); drops.clear(); frames = slowCount = 0;
 }
 LibraryItem *Store::find(const std::string &id) { for (auto &i : library) if (i.id == id) return &i; return nullptr; }
 // ---- helpers
@@ -73,7 +102,7 @@ std::string typeName(const std::string &t) { if (t == "movie") return "Movies"; 
 void spinner(float x, float y, float r) { for (int i = 0; i < 8; i++) { float a = float(i) * 0.7854f, k = std::fmod(app.time * 1.4f - float(i) / 8 + 8, 1.f); gfx::rect({x + std::cos(a) * r - r * .16f, y + std::sin(a) * r - r * .16f, r * .32f, r * .32f}, AMBER.fade(1 - k * .85f), r * .16f); } }
 // ---- app
 bool App::init(std::string &err) {
-    http::init(); store.load(); jobs.start(4); images.start(); bool small = platform::limitedMemory();
+    http::init(); store.load(); store.saver.start(); jobs.start(4); images.start(); bool small = platform::limitedMemory();
     PlayerOptions o{small ? size_t(64) << 20 : size_t(384) << 20, small ? size_t(24) << 20 : size_t(96) << 20, store.set.upload, small ? std::min(20, store.set.peers) : store.set.peers, store.set.subLang, store.set.audioLang, store.set.subSize, store.set.hwdec};
     if (!player.init(o, err)) return false;
     rebuildTabs();
@@ -88,7 +117,7 @@ void App::firstAddons() {
         [this, l] { fetchingFirst = false; if (store.addons.empty() && !l->empty()) { store.addons = *l; store.save(); addonRevision++; } });
 }
 void App::rebuildTabs() { tabs = {makeHome(), makeDiscover(), makeLibrary(), makeSearch(), makeAddons(), makeSettings()}; }
-void App::shutdown() { stack.clear(); pending.clear(); tabs.clear(); player.shutdown(); bt::waitForSessions(1500); jobs.stop(); images.stop(); store.save(); }
+void App::shutdown() { stack.clear(); pending.clear(); tabs.clear(); player.shutdown(); bt::waitForSessions(1500); jobs.stop(); images.stop(); store.save(); store.saver.stop(); }
 void App::openDetail(const Meta &m) { push(makeDetail(m)); }
 void App::openStreams(const Meta &m, const std::string &v, const std::string &t) { push(makeStreams(m, v, t)); }
 void App::play(const Stream &s, const Meta &m, const std::string &vid, const std::string &title) {
@@ -154,7 +183,7 @@ void App::signedIn() { store.save(); syncTries = 0; syncDown(false); }
 void App::signOut() { auto acc = std::make_shared<Account>(store.account); jobs.run(life, [acc] { acc->logout(); }, nullptr); store.account = Account(); store.library.clear(); store.save(); libraryRevision++; toast("Signed out. Your addons stay on this console."); }
 void App::saveLibraryItem(LibraryItem i, bool push) {
     json::Value raw = i.raw.isObject() ? i.raw : json::Value::object(); raw.set("_mtime", isoNow()); i.raw = raw;
-    auto &l = store.library; l.erase(std::remove_if(l.begin(), l.end(), [&](const LibraryItem &x) { return x.id == i.id; }), l.end()); l.insert(l.begin(), i); store.save(); libraryRevision++;
+    auto &l = store.library; l.erase(std::remove_if(l.begin(), l.end(), [&](const LibraryItem &x) { return x.id == i.id; }), l.end()); l.insert(l.begin(), i); if (push) store.save(); else store.saveProgress(i); libraryRevision++;
     if (push && store.account.loggedIn()) { Account acc = store.account; jobs.run(life, [=]() mutable { std::string e; if (!acc.pushLibraryItem(i, e)) fprintf(stderr, "library sync: %s\n", e.c_str()); }, nullptr); }
 }
 static void icon(int k, float x, float y, Color c) { // simple glyphs drawn from primitives, centred on x,y
@@ -184,7 +213,7 @@ void App::drawHints(Screen &s) {
 }
 void App::frame(In &in, int w, int h) {
     if (time >= syncAt && store.account.loggedIn() && (stack.empty() || !stack.back()->video())) syncDown(true);
-    jobs.drain(); player.pump(); Screen *top = stack.empty() ? tabs[size_t(tab)].get() : stack.back().get();
+    jobs.drain(); player.pump(); frames.mark(0); Screen *top = stack.empty() ? tabs[size_t(tab)].get() : stack.back().get();
     if (in.tap) { for (size_t i = hots.size(); i-- > 0;) if (hots[i].r.has(in.tx, in.ty)) { auto f = hots[i].f; f(); break; } }
     else if (rail) { if (in.up) railSel = (railSel + 5) % 6; if (in.down) railSel = (railSel + 1) % 6; if (in.right || in.b || in.a) { if (!in.b && railSel != tab) { tab = railSel; tabs[size_t(tab)]->shown(); } railSel = tab; rail = false; } }
     else top->input(in);
@@ -193,11 +222,11 @@ void App::frame(In &in, int w, int h) {
     hots.clear(); images.upload();
     size_t from = stack.size(); while (from > 0 && stack[from - 1]->overlay()) from--;
     Screen *base = from ? stack[from - 1].get() : tabs[size_t(tab)].get(); bool video = base->video();
-    if (video) player.render(w, h);
+    frames.mark(2); if (video) player.render(w, h); frames.mark(1);
     gfx::begin(w, h, !video); hotOn = from == stack.size(); base->draw();
     if (!from) drawRail();
     hotOn = true; for (size_t i = from; i < stack.size(); i++) { gfx::rect({0, 0, 1920, 1080}, BG.fade(.72f)); stack[i]->draw(); }
     Screen *cur = stack.empty() ? tabs[size_t(tab)].get() : stack.back().get(); if (!cur->video()) drawHints(*cur);
     if (time < noteUntil) { float k = std::min(1.f, (noteUntil - time) * 3), tw = std::min(1500.f, gfx::measure(note, 28)); gfx::rect({960 - tw / 2 - 36, 920, tw + 72, 72}, PANEL2.fade(k), 20); gfx::rect({960 - tw / 2 - 36, 936, 6, 40}, AMBER.fade(k), 3); gfx::text(note, 960, 940, 28, INK.fade(k), false, gfx::Center, 1500); }
-    gfx::end();
+    gfx::end(); frames.mark(2);
 }

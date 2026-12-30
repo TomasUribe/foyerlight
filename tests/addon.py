@@ -14,6 +14,10 @@ V5 = R.rar5([("clip.mkv", CLIP)], 5000000, "clip"); ARC["x.nzb"] = R.post(V5, ST
 NS = f"nntp://me%40x:p%3Aw%2F1@127.0.0.1:{PORT + 5}/4"
 S = [x for x in S if x["name"] != "Usenet"]; S[1:1] = [{"name": "RAR", "rarUrls": arc(V5)}, {"name": "ZIP stored", "zipUrls": arc([("s.zip", zipped(0))])}, {"name": "ZIP compressed", "zipUrls": arc([("d.zip", zipped(8))])},
     {"name": "Usenet", "nzbUrl": B + "/arc/x.nzb", "servers": [NS]}, {"name": "Usenet\nown server", "nzbUrl": B + "/arc/x.nzb"}, {"name": "Usenet\nexpired", "nzbUrl": B + "/arc/gone.nzb", "servers": [NS]}]
+S[:0] = [{"name": "Embedded\nsubtitles", "url": B + "/media/subbed.mkv", "behaviorHints": {"proxyHeaders": {"request": {"Referer": "https://foyerlight.test/"}}}},
+    {"name": "HTTPS file", "url": "https://media.w3.org/2010/05/sintel/trailer.mp4"}, {"name": "HTTPS HLS", "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"}]
+# The first match is broken on purpose: the app has to go on to the next one. The Spanish one comes over https.
+SUBS = [{"id": "0", "lang": "eng", "url": B + "/media/none.srt"}, {"id": "1", "lang": "eng", "url": B + "/media/subs.srt"}, {"id": "2", "lang": "spa", "url": os.environ.get("HTTPS_SUB", B + "/media/subs.srt")}]
 class H(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, f, *a): print(f % a, "| referer:", self.headers.get("Referer"), "| range:", self.headers.get("Range"), flush=True)
@@ -24,7 +28,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         r = {"/manifest.json": {"id": "test.foyerlight", "version": "1.0.0", "name": "Foyerlight test", "description": "Every stream type", "resources": ["catalog", "meta", "stream", "subtitles"], "types": ["series"], "idPrefixes": ["mq:"], "catalogs": [{"type": "series", "id": "t", "name": "Test titles"}]},
              "/catalog/series/t.json": {"metas": [{k: M[k] for k in ("id", "type", "name", "description")}]}, "/meta/series/mq:show.json": {"meta": M}}.get(p)
         if p.startswith("/stream/"): r = {"streams": S}
-        if p.startswith("/subtitles/"): r = {"subtitles": [{"id": "1", "lang": "eng", "url": B + "/media/subs.srt"}]}
+        if p.startswith("/subtitles/"): r = {"subtitles": SUBS}
         self.out(200 if r else 404, "application/json", json.dumps(r or {}).encode())
     def out(self, c, t, b, h={}):
         self.send_response(c); self.send_header("Content-Type", t); self.send_header("Content-Length", str(len(b))); [self.send_header(k, v) for k, v in h.items()]; self.end_headers(); self.wfile.write(b)

@@ -63,6 +63,8 @@ std::vector<Addon> fetchAddonCatalog(const Addon &, const Catalog &, std::string
 bool fetchMeta(const std::vector<Addon> &, const std::string &type, const std::string &id, Meta &out, std::string &err);
 std::vector<Stream> fetchStreams(const Addon &, const std::string &type, const std::string &videoId, std::string &err);
 std::vector<Subtitle> fetchSubtitles(const Addon &, const std::string &type, const std::string &videoId, const Stream &);
+bool fetchSubtitleText(const std::string &url, std::string &utf8, std::string &err);
+std::string subtitleUtf8(const std::string &raw); // UTF-16 and Western European files become UTF-8
 
 struct LinkCode { std::string code, link; };
 class Account {

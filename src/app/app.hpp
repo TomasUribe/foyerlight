@@ -36,7 +36,23 @@ private:
     struct Want { std::string url; int w, h; }; std::deque<Want> wants; std::deque<std::pair<std::string, Pixels>> decoded; bool quit = false; uint64_t frame = 1;
 };
 struct Settings { bool upload = true, hwdec = true; int peers = 40, subSize = 44; std::string subLang = "eng", audioLang = "", server, usenet; }; // usenet: nntp(s)://user:pass@host:port/connections
+// Writes files on its own thread: the SD card can take long enough to make the video skip.
+class Saver {
+public:
+    void start(); void stop(); // stop finishes what is waiting
+    void put(const std::string &name, std::string text); // empty text removes the file
+private:
+    std::thread thread; std::mutex m; std::condition_variable cv; std::deque<std::pair<std::string, std::string>> todo; std::map<std::string, size_t> last; bool quit = false;
+};
+// Remembers where a slow frame during playback spent its time, and writes it to the log once the video is closed.
+class FrameLog {
+public:
+    void mark(int stage); void next(const Player &p); void report();
+private:
+    struct Slow { double pos; float ms[5]; }; std::vector<Slow> slow; std::vector<double> drops; float ms[5] = {}; uint64_t at = 0; int64_t seen = 0; unsigned frames = 0, slowCount = 0;
+};
 struct Store {
+    Saver saver; void saveProgress(const LibraryItem &); // only this title, small enough to do during a video
     Settings set; Account account; std::vector<Addon> addons; std::vector<LibraryItem> library;
     void load(); void save(); LibraryItem *find(const std::string &id);
 };
@@ -49,7 +65,7 @@ struct Screen {
 using ScreenP = std::shared_ptr<Screen>;
 class App {
 public:
-    Jobs jobs; Images images; Store store; Player player; float time = 0, dt = 0; int addonRevision = 0, libraryRevision = 0;
+    Jobs jobs; Images images; Store store; Player player; FrameLog frames; float time = 0, dt = 0; int addonRevision = 0, libraryRevision = 0;
     bool init(std::string &err); void shutdown(); void frame(In &, int fbW, int fbH);
     void push(ScreenP s) { pending.push_back(std::move(s)); } void pop() { popping = true; }
     void toast(const std::string &s) { note = s; noteUntil = time + 4.5f; }

@@ -32,6 +32,19 @@ struct TorrentIo { // one open stream; holds the session alive while mpv's threa
         return 0;
     }
 };
+struct SubtitleIo { // a downloaded subtitle file, served from memory
+    std::shared_ptr<const std::string> t; size_t pos = 0;
+    static int open(void *u, char *uri, mpv_stream_cb_info *i) {
+        auto *p = static_cast<Player *>(u); const char *n = strstr(uri, "://"); size_t k = n ? size_t(atoi(n + 3)) : 0; std::lock_guard<std::mutex> g(p->subGate); if (!n || k >= p->subTexts.size()) return MPV_ERROR_LOADING_FAILED;
+        i->cookie = new SubtitleIo{p->subTexts[k]};
+        i->read_fn = [](void *c, char *b, uint64_t n) -> int64_t { auto *s = static_cast<SubtitleIo *>(c); size_t m = std::min(size_t(n), s->t->size() - s->pos); memcpy(b, s->t->data() + s->pos, m); s->pos += m; return int64_t(m); };
+        i->seek_fn = [](void *c, int64_t o) -> int64_t { auto *s = static_cast<SubtitleIo *>(c); if (o < 0 || size_t(o) > s->t->size()) return MPV_ERROR_GENERIC; s->pos = size_t(o); return o; };
+        i->size_fn = [](void *c) -> int64_t { return int64_t(static_cast<SubtitleIo *>(c)->t->size()); };
+        i->close_fn = [](void *c) { delete static_cast<SubtitleIo *>(c); };
+        return 0;
+    }
+};
+static const uint64_t SUBTITLE = 7; // marks replies to sub-add
 #define M static_cast<mpv_handle *>(mpv)
 #define R static_cast<mpv_render_context *>(ctx)
 bool Player::init(const PlayerOptions &o, std::string &err) {
@@ -50,7 +63,7 @@ bool Player::init(const PlayerOptions &o, std::string &err) {
 #endif
     set("sub-font-size", std::to_string(o.subSize)); set("slang", o.subLang); set("alang", o.audioLang); set("audio-channels", "stereo"); set("keep-open", "yes");
     if (mpv_initialize(M) < 0) { err = "The video player could not start"; mpv_terminate_destroy(M); mpv = nullptr; return false; }
-    mpv_stream_cb_add_ro(M, "foyerlight", this, TorrentIo::open);
+    mpv_stream_cb_add_ro(M, "foyerlight", this, TorrentIo::open); mpv_stream_cb_add_ro(M, "foyersub", this, SubtitleIo::open);
     mpv_opengl_init_params gl{[](void *, const char *n) { return SDL_GL_GetProcAddress(n); }, nullptr};
     mpv_render_param p[] = {{MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_OPENGL)}, {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl}, {MPV_RENDER_PARAM_INVALID, nullptr}};
     mpv_render_context *rc = nullptr; int r = mpv_render_context_create(&rc, M, p);
@@ -58,6 +71,7 @@ bool Player::init(const PlayerOptions &o, std::string &err) {
     ctx = rc;
     for (auto k : {"time-pos", "duration", "demuxer-cache-time"}) mpv_observe_property(M, 0, k, MPV_FORMAT_DOUBLE);
     for (auto k : {"pause", "paused-for-cache", "eof-reached", "seeking"}) mpv_observe_property(M, 0, k, MPV_FORMAT_FLAG);
+    mpv_observe_property(M, 0, "frame-drop-count", MPV_FORMAT_INT64);
     for (auto k : {"track-list", "hwdec-current", "video-codec"}) mpv_observe_property(M, 0, k, MPV_FORMAT_STRING);
     return true;
 }
@@ -68,7 +82,7 @@ static void setList(mpv_handle *h, const char *name, const std::vector<std::stri
 }
 bool Player::play(const stremio::Stream &s, const std::string &url, double start, std::string &err) {
     stop(); if (!mpv) { err = "The video player is not running"; return false; }
-    pos = start; dur = cached = subDelay = 0; paused = ended = failed = started = false; buffering = true; error.clear(); tracks.clear(); codec.clear(); decoder.clear();
+    pos = start; dur = cached = subDelay = 0; dropped = 0; paused = ended = failed = started = subFailed = false; { std::lock_guard<std::mutex> g(subGate); subTexts.clear(); } buffering = true; error.clear(); tracks.clear(); codec.clear(); decoder.clear();
     std::string target = url.empty() ? s.url : url;
     if (url.empty() && s.kind == stremio::Stream::Torrent) {
         bt::Request r; r.trackers = s.trackers; r.fileIdx = s.fileIdx; r.filename = s.filename; r.mustInclude = s.fileMustInclude;
@@ -98,6 +112,7 @@ void Player::pump() {
     for (mpv_event *e; (e = mpv_wait_event(M, 0))->event_id != MPV_EVENT_NONE;) {
         if (e->event_id == MPV_EVENT_FILE_LOADED) started = true;
         else if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) buffering = false;
+        else if (e->event_id == MPV_EVENT_COMMAND_REPLY && e->reply_userdata == SUBTITLE) { if (e->error < 0) { fprintf(stderr, "subtitles: %s\n", mpv_error_string(e->error)); subFailed = true; } }
         else if (e->event_id == MPV_EVENT_END_FILE) {
             auto *x = static_cast<mpv_event_end_file *>(e->data);
             if (x->reason == MPV_END_FILE_REASON_ERROR && active) { failed = true; error = mpv_error_string(x->error); if (session && session->stats().failed) error = session->stats().error; if (files && files->status().failed) error = files->status().error; }
@@ -105,6 +120,7 @@ void Player::pump() {
         } else if (e->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             auto *p = static_cast<mpv_event_property *>(e->data); std::string n = p->name;
             if (p->format == MPV_FORMAT_DOUBLE) { double v = *static_cast<double *>(p->data); if (n == "time-pos") pos = v; else if (n == "duration") dur = v; else cached = v; }
+            else if (p->format == MPV_FORMAT_INT64) dropped = *static_cast<int64_t *>(p->data);
             else if (p->format == MPV_FORMAT_FLAG) { bool v = *static_cast<int *>(p->data); if (n == "pause") paused = v; else if (n == "eof-reached") ended = v && started; else if (v) buffering = true; else if (started) buffering = false; }
             else if (p->format == MPV_FORMAT_STRING) {
                 std::string v = *static_cast<char **>(p->data);
@@ -119,7 +135,15 @@ void Player::swapped() { if (ctx) mpv_render_context_report_swap(R); }
 void Player::togglePause() { int f = !paused; mpv_set_property_async(M, 0, "pause", MPV_FORMAT_FLAG, &f); }
 void Player::seekTo(double s) { std::string t = std::to_string(std::max(0.0, s)); const char *c[] = {"seek", t.c_str(), "absolute+keyframes", nullptr}; mpv_command_async(M, 0, c); pos = s; ended = false; }
 void Player::setTrack(const std::string &type, int id) { std::string v = id ? std::to_string(id) : "no"; mpv_set_property_string(M, type == "sub" ? "sid" : "aid", v.c_str()); }
-void Player::addSubtitle(const std::string &u, const std::string &t, const std::string &l) { const char *c[] = {"sub-add", u.c_str(), "select", t.c_str(), l.c_str(), nullptr}; mpv_command_async(M, 0, c); }
+void Player::addSubtitle(const std::string &text, const std::string &t, const std::string &l) {
+    std::string u; { std::lock_guard<std::mutex> g(subGate); u = "foyersub://" + std::to_string(subTexts.size()); subTexts.push_back(std::make_shared<const std::string>(text)); }
+    const char *c[] = {"sub-add", u.c_str(), "select", t.c_str(), l.c_str(), nullptr}; mpv_command_async(M, SUBTITLE, c);
+}
+std::string Player::timing() {
+    std::string s; if (!mpv) return s;
+    for (auto k : {"container-fps", "frame-drop-count", "decoder-frame-drop-count", "vo-delayed-frame-count"}) { char *v = mpv_get_property_string(M, k); s += std::string(s.empty() ? "" : ", ") + k + " " + (v ? v : "-"); mpv_free(v); }
+    return s;
+}
 void Player::liftSubtitles(bool up) { if (up == lifted) return; lifted = up; mpv_set_property_string(M, "sub-pos", up ? "78" : "100"); }
 void Player::setSubDelay(double s) { subDelay = s; mpv_set_property_async(M, 0, "sub-delay", MPV_FORMAT_DOUBLE, &s); }
 #else // PC preview build: no video, only the interface around it
@@ -135,6 +159,7 @@ void Player::togglePause() { paused = !paused; }
 void Player::seekTo(double s) { pos = s; }
 void Player::setTrack(const std::string &, int) {}
 void Player::addSubtitle(const std::string &, const std::string &, const std::string &) {}
+std::string Player::timing() { return "no video"; }
 void Player::liftSubtitles(bool) {}
 void Player::setSubDelay(double s) { subDelay = s; }
 #endif
